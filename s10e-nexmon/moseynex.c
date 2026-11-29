@@ -28,6 +28,8 @@
  *   /data/adb/mosey-extended/amsdu    "auto" (default), "off", or frames per A-MSDU (2-7)
  *   /data/adb/mosey-extended/no_rx_ampdu  present: no Block Ack agreements (no A-MPDU receive)
  *   /data/adb/mosey-extended/rx_ring  minimum capture ring in MiB (default 64, 0 = mosey's own)
+ *   /data/adb/mosey-extended/tx_ampdu present: send through the firmware so that it can aggregate
+ *                                     (experiment, never tried against a real peer)
  *   /data/adb/mosey-extended/tx_filter    present: all sent frames are kept out of the capture ring,
  *                                         not only the large ones
  *   /data/adb/mosey-extended/no_tx_filter present: no sent frame is kept out of it
@@ -1973,6 +1975,80 @@ static void tx_stats(size_t bytes, long long t0, long long t1, bool ok)
     }
 }
 
+/* ---- sending through the firmware's station entry (experiment, file TX_AMPDU) ----------------
+ * Once a transfer to the peer is seen, the firmware is given an entry for it and asked to set up a
+ * Block Ack agreement. After the peer accepted, data frames for it are marked (radiotap pad byte)
+ * and leave through the firmware's own transmit path, which can aggregate them. If the peer's
+ * answers stop coming for 3 s the frames are injected as before. */
+#define TX_AMPDU        "/data/adb/mosey-extended/tx_ampdu"
+#define TX_VIA_FW       0xb0
+#define NEX_TXSTAT      0x632
+#define NEX_TXSTAT_MAGIC 0x5458414du
+enum { TXA_IDLE, TXA_ASKING, TXA_ON, TXA_GAVE_UP };
+static _Atomic int g_txa;
+static _Atomic unsigned int g_txa_large, g_txa_marked;
+static unsigned char g_txa_peer[6], g_txa_bssid[6];
+
+static void *txa_setup(void *arg)
+{
+    (void)arg;
+    uint32_t st[4] = { 0 };
+    if (nex_ioctl(NEX_TXSTAT, st, sizeof(st), false) < 0 || st[0] != NEX_TXSTAT_MAGIC) {
+        logf_("tx ampdu: the firmware has no support");
+        g_txa = TXA_GAVE_UP;
+        return NULL;
+    }
+    struct { uint32_t which; unsigned char peer[6], bssid[6], body[12]; } q = { 2, { 0 }, { 0 },
+                                                                              { 0 } };
+    memcpy(q.peer, g_txa_peer, 6);
+    memcpy(q.bssid, g_txa_bssid, 6);
+    int ret = nex_ioctl(0x631, &q, sizeof(q), true);
+    logf_("tx ampdu: station entry for %02x:%02x:..:%02x -> ret=%d", q.peer[0], q.peer[1],
+          q.peer[5], ret);
+    if (ret < 0) {
+        g_txa = TXA_GAVE_UP;
+        return NULL;
+    }
+    char v[sizeof("ampdu_send_addba") + 8] = "ampdu_send_addba";
+    memcpy(v + sizeof("ampdu_send_addba"), g_txa_peer, 6);
+    for (int i = 0; i < 6 && g_txa == TXA_ASKING && g_armed; i++) {
+        ret = nex_ioctl(WLC_SET_VAR, v, sizeof(v), true);
+        logf_("tx ampdu: asked the peer for a Block Ack agreement -> ret=%d", ret);
+        sleep(1);
+    }
+    if (g_txa == TXA_ASKING) {
+        logf_("tx ampdu: no agreement, staying with injected frames");
+        g_txa = TXA_GAVE_UP;
+    }
+    return NULL;
+}
+
+/* A frame about to be injected: d is radiotap (rl bytes, rewritten by us) plus 802.11. */
+static void txa_frame(unsigned char *d, size_t len, size_t rl)
+{
+    const unsigned char *h = d + rl;
+    if (len < rl + 34 || h[0] != 0x88 || h[1] != 0 || (h[4] & 1) || (h[24] & 0x80))
+        return;
+    int state = g_txa;
+    if (state == TXA_IDLE && len > 1000) {
+        if (atomic_fetch_add(&g_txa_large, 1) < 100)
+            return;
+        int idle = TXA_IDLE;
+        if (access(TX_AMPDU, F_OK) != 0 || !atomic_compare_exchange_strong(&g_txa, &idle, TXA_ASKING))
+            return;
+        memcpy(g_txa_peer, h + 4, 6);
+        memcpy(g_txa_bssid, h + 16, 6);
+        pthread_t t;
+        if (pthread_create(&t, NULL, txa_setup, NULL) == 0)
+            pthread_detach(t);
+        else
+            g_txa = TXA_GAVE_UP;
+    } else if (state == TXA_ON && memcmp(h + 4, g_txa_peer, 6) == 0) {
+        d[1] = TX_VIA_FW;                /* also keeps it out of an A-MSDU */
+        g_txa_marked++;
+    }
+}
+
 static ssize_t inject(const void *buf, size_t len)
 {
     if (len > MAX_FRAME) {
@@ -1998,6 +2074,9 @@ static ssize_t inject(const void *buf, size_t len)
     } else {
         memcpy(f->data, buf, len);
     }
+
+    if (g_dp_on && hl && is_data)
+        txa_frame((unsigned char *)f->data, flen, hl);
 
     long long t0 = now_ns();
     /* MOSEYNEX_DATAPATH=2 keeps management/action frames on the ioctl path (with that
@@ -2096,7 +2175,21 @@ static void *ba_thread(void *arg)
         goto done;
     }
     logf_("rx ampdu: on");
+    uint64_t seen_rx = 0;
+    struct timespec seen_at = { 0 };
     while (g_armed) {
+        if (g_txa == TXA_ON) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            uint64_t rx = tun_bytes("rx_bytes");
+            if (!seen_at.tv_sec || rx != seen_rx) {
+                seen_rx = rx;
+                seen_at = now;
+            } else if (now.tv_sec - seen_at.tv_sec >= 3) {
+                logf_("tx ampdu: nothing from the peer for 3 s, back to injected frames");
+                g_txa = TXA_GAVE_UP;
+            }
+        }
         unsigned char b[256];
         struct sockaddr_ll from = { 0 };
         socklen_t flen = sizeof(from);
@@ -2114,7 +2207,8 @@ static void *ba_thread(void *arg)
         }
         if (m[25] > 1 || (size_t)n < rl + 33)   /* ADDBA request or response */
             continue;
-        if (!receiving()) {
+        bool ours = m[25] == 1 && g_txa == TXA_ASKING && memcmp(m + 10, g_txa_peer, 6) == 0;
+        if (!ours && !receiving()) {
             held++;
             continue;
         }
@@ -2130,8 +2224,22 @@ static void *ba_thread(void *arg)
             requests++;
         else
             responses++;
+        if (ours) {
+            unsigned int status = m[27] | m[28] << 8;
+            logf_("tx ampdu: the peer answered, status %u -> ret=%d", status, ret);
+            g_txa = ret >= 0 && status == 0 ? TXA_ON : TXA_GAVE_UP;
+        }
         if (requests + responses + failed <= 6)
             logf_("rx ampdu: gave action %u token %u to the firmware -> ret=%d", m[25], m[26], ret);
+    }
+    {
+        uint32_t st[4] = { 0 };
+        if (nex_ioctl(NEX_TXSTAT, st, sizeof(st), false) >= 0 && st[0] == NEX_TXSTAT_MAGIC)
+            logf_("tx ampdu: state=%d marked=%u firmware sent=%u refused=%u", g_txa, g_txa_marked,
+                  st[1], st[2]);
+        g_txa = TXA_IDLE;
+        g_txa_large = 0;
+        g_txa_marked = 0;
     }
     logf_("rx ampdu: requests=%u responses=%u failed=%u delba=%u last reason=%u not receiving=%u",
           requests, responses, failed, delba, reason, held);

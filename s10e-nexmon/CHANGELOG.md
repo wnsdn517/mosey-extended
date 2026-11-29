@@ -1,3 +1,9 @@
+## Unreleased
+
+- Sending (experiment, off by default, never tried against a real device): with the file `tx_ampdu`
+  data goes through the firmware's transmit path so that it can aggregate (A-MPDU); needs the new
+  firmware
+
 ## 0.10
 
 - Receiving: Apple devices can now send aggregated frames (A-MPDU) to the phone; needs the new

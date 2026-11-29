@@ -248,6 +248,7 @@ Leave these alone unless you are measuring something.
 | `keep_memcg` | MoseyApp is moved out of its memory cgroup in a session | It stays; receiving can then pause for a second at a time when memory is short |
 | `irq_cpu` | The Wi-Fi interrupt is not moved | Moved to that CPU core while sharing, e.g. `4`. No speed gain has been shown |
 | `no_monwatch` | The monitor-mode watchdog runs | Paused, for using monitor mode by hand |
+| `tx_ampdu` | Frames are injected | Experiment, never tried against a real device: sent through the firmware so that it can aggregate. Transfers may fail |
 
 **Sent frames in the receive buffer.** While sending, the phone also receives a copy of what it sends. It
 is useless and only costs work, so some of it is dropped:

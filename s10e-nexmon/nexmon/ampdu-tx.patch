@@ -1,0 +1,151 @@
+diff --git a/patches/bcm4375b1/18_41_117_sta/nexmon/src/datapath.c b/patches/bcm4375b1/18_41_117_sta/nexmon/src/datapath.c
+--- a/patches/bcm4375b1/18_41_117_sta/nexmon/src/datapath.c
++++ b/patches/bcm4375b1/18_41_117_sta/nexmon/src/datapath.c
+@@ -38,6 +38,9 @@
+ #define AMSDU_HEAD      0xa1
+ #define AMSDU_TAIL      0xa2
+ #define AMSDU_MID       0xa3
++#define TX_VIA_FW       0xb0
++
++int nex_send_peer(struct wlc_info *wlc, struct sk_buff *p);
+ #define LBUF_NEXTID     0x18
+ 
+ struct pktfetch_info {
+@@ -68,7 +71,8 @@
+         return 0;
+     rl = d[2] | (d[3] << 8);
+     /* d[1]: radiotap pad, used by the host to mark the halves of an A-MSDU pair */
+-    return d[0] == 0 && (d[1] == 0 || (d[1] >= AMSDU_HEAD && d[1] <= AMSDU_MID)) &&
++    return d[0] == 0 && (d[1] == 0 || d[1] == TX_VIA_FW ||
++                         (d[1] >= AMSDU_HEAD && d[1] <= AMSDU_MID)) &&
+            rl >= 8 && rl <= 64;
+ }
+ 
+@@ -85,6 +89,13 @@
+ {
+     unsigned char *d = (unsigned char *) lb->data;
+ 
++    if (d[1] == TX_VIA_FW) {
++        d[1] = 0;
++        if (nex_send_peer(wlc, lb)) {
++            nex_dp_stat[7]++;
++            return;
++        }
++    }
+     if (d[1] == AMSDU_HEAD) {
+         if (amsdu_head) {
+             nex_amsdu_stat[1]++;
+diff --git a/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c b/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
+--- a/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
++++ b/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
+@@ -249,6 +249,63 @@
+ static void *nex_peer_scb = 0;
+ static unsigned char nex_peer_ea[6], nex_cfg_save[13];
+ static unsigned int nex_ba_count[3] = { 0 };   /* requests, responses, refused */
++static unsigned char *nex_vht_rec = 0;         /* the peer's VHT record, zero before we wrote it */
++static unsigned int nex_vht_save[4];
++static unsigned int nex_tx_peer = 0;           /* the entry was set up for sending */
++static unsigned int nex_tx_count[2] = { 0 };   /* frames sent through the firmware, refused */
++
++/* A station that associated has its VHT capabilities in a 16 byte record (S10e: read from the
++ * router's entry; flags and MCS map for 2 streams up to MCS 9). */
++static void
++nex_vht_up(struct wlc_info *wlc, void *scb)
++{
++    static const unsigned int router[4] = { 0x00fb0000, 0x0100fffa, 0x1eff0000, 0x00000007 };
++    unsigned int *vht = *(unsigned int **) ((char *) wlc + 0x428);
++    unsigned int **slot, *rec;
++
++    if (!vht || vht[0] != (unsigned int) wlc)
++        return;
++    slot = ((unsigned int **(*)(unsigned int, void *)) vht[1])(vht[2], scb);
++    rec = slot ? *slot : 0;
++    if (!rec || rec[0] || rec[1])
++        return;
++    memcpy(nex_vht_save, rec, 16);
++    memcpy(rec, (void *) router, 16);
++    nex_vht_rec = (unsigned char *) rec;
++}
++
++/* A frame from the host for the peer (radiotap, QoS data header, body) as an 802.3 frame through
++ * the firmware's own transmit path. 0: not ours, send it as an injected frame. */
++int
++nex_send_peer(struct wlc_info *wlc, struct sk_buff *p)
++{
++    unsigned char *d = (unsigned char *) p->data, *h;
++    unsigned char eth[14];
++    unsigned int rl = d[2] | (d[3] << 8), i, n;
++
++    if (!nex_tx_peer || !nex_peer_scb || !wlc->monitor || p->len < rl + 26 + 8)
++        goto no;
++    h = d + rl;
++    if (h[0] != 0x88 || h[1] != 0 || (h[24] & 0x80))
++        goto no;
++    for (i = 0; i < 6; i++)
++        if (h[4 + i] != nex_peer_ea[i])
++            goto no;
++    n = p->len - rl - 26;
++    if (n > 1500)
++        goto no;
++    memcpy(eth, h + 4, 12);                       /* destination, source */
++    eth[12] = n >> 8;
++    eth[13] = n;
++    skb_pull(p, rl + 26 - 14);
++    memcpy(p->data, eth, 14);
++    nex_tx_count[0]++;
++    ((int (*)(void *, void *, void *)) 0x23c231)(wlc, p, 0);
++    return 1;
++no:
++    nex_tx_count[1]++;
++    return 0;
++}
+ 
+ static void
+ nex_peer_down(struct wlc_info *wlc)
+@@ -257,6 +314,11 @@
+ 
+     if (!c)
+         return;
++    nex_tx_peer = 0;
++    if (nex_vht_rec) {
++        memcpy(nex_vht_rec, nex_vht_save, 16);
++        nex_vht_rec = 0;
++    }
+     if (nex_peer_scb)
+         ((void (*)(void *, void *, unsigned int)) 0x10c5f5)(wlc, nex_peer_scb, 0x13);
+     memcpy(c + 0x04, nex_cfg_save, 2);
+@@ -305,6 +367,7 @@
+     ((void (*)(void *, void *, unsigned int)) 0x10c829)(wlc, scb, 16);  /* authorized */
+     memcpy(scb + 0x34, (void *) rates, sizeof(rates));
+     memcpy(scb, (void *) caps, sizeof(caps));
++    nex_vht_up(wlc, scb);
+     ((void (*)(void *, void *)) 0x10d4b9)(wlc, scb);                    /* rate control */
+     memcpy(nex_peer_ea, ea, 6);
+     nex_peer_scb = scb;
+@@ -402,6 +465,11 @@
+                 unsigned int r[4] = { 0x42415258, nex_ba_count[0], nex_ba_count[1], nex_ba_count[2] };
+                 memcpy(arg, r, sizeof(r));
+                 ret = IOCTL_SUCCESS;
++            } else if (len >= 28 && wlc->monitor && *(unsigned int *) arg == 2 && !(arg[4] & 1)) {
++                if (nex_peer_up(wlc, (unsigned char *) arg + 4, (unsigned char *) arg + 10)) {
++                    nex_tx_peer = 1;
++                    ret = IOCTL_SUCCESS;
++                }
+             } else if (len >= 28 && wlc->monitor && *(unsigned int *) arg <= 1 && !(arg[4] & 1)) {
+                 unsigned int which = *(unsigned int *) arg;
+                 void *mod = *(void **) ((char *) wlc + (which ? 0x78 : 0x7c));
+@@ -419,6 +487,14 @@
+             }
+             break;
+ 
++        case 0x632:   /* send path: magic, frames sent through the firmware, refused, peer set up */
++            if (len >= 16) {
++                unsigned int r[4] = { 0x5458414d, nex_tx_count[0], nex_tx_count[1], nex_tx_peer };
++                memcpy(arg, r, sizeof(r));
++                ret = IOCTL_SUCCESS;
++            }
++            break;
++
+         case 0x614:
+             if (len >= (int) sizeof(nex_dp_stat)) {
+                 memcpy(arg, nex_dp_stat, sizeof(nex_dp_stat));

@@ -31,15 +31,22 @@ DP_PATCH=$HERE/datapath.patch
 # mosey: the peer's Block Ack frames reach the firmware (ioctl 0x631), so it can send A-MPDUs to us.
 # It sits on top of the data path patch, which cannot be checked on its own once this one is in.
 BA_PATCH=$HERE/ampdu.patch
-if git apply --check -R "$BA_PATCH" 2>/dev/null; then
-    echo "datapath and ampdu patches already applied"
+# mosey: experiment, sending to the peer through the firmware's transmit path (A-MPDU), on top again
+TX_PATCH=$HERE/ampdu-tx.patch
+if git apply --check -R "$TX_PATCH" 2>/dev/null; then
+    echo "datapath, ampdu and ampdu-tx patches already applied"
 else
-    if git apply --check -R "$DP_PATCH" 2>/dev/null; then
-        echo "datapath patch already applied"
+    if git apply --check -R "$BA_PATCH" 2>/dev/null; then
+        echo "datapath and ampdu patches already applied"
     else
-        git apply "$DP_PATCH"
+        if git apply --check -R "$DP_PATCH" 2>/dev/null; then
+            echo "datapath patch already applied"
+        else
+            git apply "$DP_PATCH"
+        fi
+        git apply "$BA_PATCH"
     fi
-    git apply "$BA_PATCH"
+    git apply "$TX_PATCH"
 fi
 
 source setup_env.sh
