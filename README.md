@@ -1,921 +1,361 @@
-> **Galaxy S10 (Exynos) port:** [Quick Share AirDrop for S10](s10e-nexmon/README.md): requirements, install, speed and troubleshooting.  
-> Forked from [thelok1s/mosey-extended](https://github.com/thelok1s/mosey-extended) by lok1s and contributors.
+# Quick Share AirDrop for Galaxy S10
 
-> [!WARNING]
-> This project is independent and not affiliated with, authorized, or endorsed by Google LLC or Apple Inc.  
-> All trademarks (including Android, Google, and AirDrop) belong to their respective owners.
-
-> [!IMPORTANT]
-> **HELP WANTED! ПРОЕКТУ НУЖНА ПОМОЩЬ!**  
-> If you own (or know someone who owns) Pixel 9 or Pixel 10 series device (excluding 9a) or any other device that supports Airdrop (Galaxy S24-26, some BBK devices) and willing to help this project – proceed to [AIRDROP TESTING GUIDE](./MOSEY_CAPTURE_TEST_SUITE.md )
-> 
-> Если у вас (или ваших знакомых) есть Pixel 9/10 (не считая 9a) или любое другое устройство поддерживающее Airdrop (Galaxy S24-26, пара устройств от BBK) и желание помочь проекту – прочтите [ГАЙД ПО ТЕСТИРОВАНИЮ AIRDROP](./MOSEY_CAPTURE_TEST_SUITE_RU.md )
-
-
-<h1 align="center">Mosey Extended v2 (MMT-Ex)</h1>
-
-<div align="center">
-  <img src="https://img.shields.io/badge/Version-v2.2-blue.svg?longCache=true&style=popout-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Updated-May 25, 2026-green.svg?longCache=true&style=flat-square" alt="Updated" />
-  <img src="https://img.shields.io/badge/MinMagisk-20.4-red.svg?longCache=true&style=flat-square" alt="MinMagisk" />
-  <img src="https://img.shields.io/badge/MinKernelSU-0.6.6-red.svg?longCache=true&style=flat-square" alt="MinKSU" />
-</div>
-
-<p align="center">
-  <a href="#english">English</a> · <a href="#русский">Русский</a>
-</p>
-
----
-
-<a id="english"></a>
-
-# English
+AirDrop through the stock Samsung Quick Share on a Galaxy S10, with the phone's own Broadcom Wi-Fi.
 
 > [!CAUTION]
-> **EXPERIMENTAL AND IN ACTIVE DEVELOPMENT!**
-> 
-> **FLASH ANY MODULES AT YOUR OWN RISK!** You **MUST** know exactly what you are doing.  
-> For research and debugging purposes only.  
+> **USE IT AT YOUR OWN RISK!** Experimental. It replaces the Wi-Fi firmware, preloads code into a root
+> daemon and edits Google Play services flags. Back up your data and know how to start your root
+> manager's safe mode (KernelSU: volume down during boot) **before** installing.
+
+> [!WARNING]
+> This project is independent and not affiliated with, authorized or endorsed by Google LLC, Apple Inc.
+> or Samsung. All trademarks belong to their respective owners.
+
+[![Download](https://img.shields.io/github/v/release/wnsdn517/mosey-extended?label=download&style=for-the-badge&color=2ea44f)](https://github.com/wnsdn517/mosey-extended/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/wnsdn517/mosey-extended/total?style=for-the-badge&label=downloads)](https://github.com/wnsdn517/mosey-extended/releases)
+
+[Changelog](s10e-nexmon/CHANGELOG.md) · [Original project's README](README_UPSTREAM.md)
 
 ## Table of Contents
 
 1. [What is this?](#1-what-is-this)
-2. [How AirDrop (mosey) works — full stack](#2-how-airdrop-mosey-works--full-stack)
-3. [Full modification tree](#3-full-modification-tree)
-4. [Supported devices & Wi-Fi modems](#4-supported-devices--wi-fi-modems)
-5. [Key files location table](#5-key-files-location-table)
-6. [Current status](#6-current-status)
-7. [Build: wonder\_mosey\_wild.ko](#7-build-wonder_mosey_wildko)
-8. [Deployment & service.sh integration](#8-deployment--servicesh-integration)
-9. [Known limitations](#9-known-limitations)
+2. [How AirDrop works here: the full stack](#2-how-airdrop-works-here-the-full-stack)
+3. [What a share session does](#3-what-a-share-session-does)
+4. [Full modification tree](#4-full-modification-tree)
+5. [Firmware patches](#5-firmware-patches)
+6. [Supported devices](#6-supported-devices)
+7. [Install and use](#7-install-and-use)
+8. [Settings](#8-settings)
+9. [Logs and troubleshooting](#9-logs-and-troubleshooting)
+10. [Key files](#10-key-files)
+11. [Build](#11-build)
+12. [Known limitations](#12-known-limitations)
 
 ---
 
 ## 1. What is this?
 
-A few weeks ago, I reverse-engineered a Pixel 10 firmware image and identified
-the missing component required to enable AirDrop-style functionality in Google
-Quick Share on older Pixel devices — and potentially any Android device.
+Google ships its AirDrop implementation for Quick Share as a native daemon, **`mosey_server`**, with a
+companion app, **MoseyApp**. The daemon speaks the whole protocol itself: AWDL (Apple's peer-to-peer
+layer on top of Wi-Fi), discovery and the file transfer. What it cannot do is create the radio access it
+needs. On a Pixel the Wi-Fi driver provides it. The [original project](README_UPSTREAM.md) transplants
+the pieces to other phones and works out what such a driver has to offer.
 
-I found a native binary named **`mosey_server`** (matching the APK extension
-component for Quick Share). Static analysis shows it is a native Android
-service, not a CLI tool. It links against `libbinder_ndk.so`, `liblog.so`,
-`libc.so`, and `libdl.so`, and contains the string
-`AServiceManager_addService`. The embedded source path
-`vendor/google/services/QuickShareExtension/src/server.rs` confirms it is part
-of the Quick Share extension and is expected to start at boot.
+The Galaxy S10 has a Broadcom BCM4375B1. Its stock driver and firmware cannot send or receive raw
+802.11 frames. This port gets them there from three sides, without changing the kernel or the driver:
 
-The binary attempts to register a native AIDL (NDK Binder) service via
-`AServiceManager_addService("com.google.pixel.service.IService/default")`.
+1. **Firmware** patched with [nexmon](https://github.com/seemoo-lab/nexmon): monitor mode, frame
+   injection and a few additions of our own.
+2. **A preloaded library**, `libmoseynex.so`, that sits between `mosey_server` and the system and
+   presents the interface the daemon expects.
+3. **Module scripts** that put the daemon, MoseyApp and their permissions in place and turn on the
+   feature in Google Play services and Samsung Quick Share.
 
-Initial attempts to inject and run this binary via KSU module failed because:
-1. `AServiceManager_addService()` requires more than just SELinux `allow` rules.
-2. The service name must be mapped to a valid SELinux service type in
-   `vendor_service_contexts`.
-3. Without that mapping, registration fails with `PERMISSION_DENIED` or
-   `UNKNOWN_ERROR`.
+## 2. How AirDrop works here: the full stack
 
-The Pixel 10 vendor image includes all required components. This project
-transplants them — along with a virtual "wonder" Wi-Fi phy — so that
-`mosey_server` can run on any rooted Android device.
+```
+Samsung Quick Share            share sheet, accept dialog
+ └─ Google Play services       Nearby Share; asks "external providers" (MoseyApp)
+     └─ MoseyApp               leaves Wi-Fi, picks the channel, starts discovery, stores files
+         └─ mosey_server       AWDL sync and peers, mDNS, discovery / ask / upload over IPv6
+             │  creates mosey0 (TUN): the AirDrop connection is ordinary IPv6 on it
+             │  opens "radiotap0": raw 802.11 frames with radiotap headers
+             └─ libmoseynex.so          LD_PRELOAD: maps radiotap0 to wlan0
+                 └─ bcmdhd (stock)      ioctls and the normal network transmit path
+                     └─ BCM4375B1 + nexmon patches ── channel 149 ── Apple device
+```
 
----
+### What the daemon asks for, and who answers
 
-## 2. How AirDrop (mosey) works — full stack
+| `mosey_server` does | On this phone |
+|---|---|
+| Opens the interface `radiotap0` | A placeholder `radiotap0` exists; the library redirects to `wlan0` |
+| Looks the interface up over nl80211 | The library adds a copy of the `wlan0` entry named `radiotap0` |
+| Sends `ART_*` private commands (channel, MAC address, rate) | The library answers them with nexmon ioctls |
+| Sends frames on a packet socket | The library hands them to the firmware to inject |
+| Receives through a `TPACKET_V3` ring | Frames from monitor mode; the library enlarges the ring |
 
-Google's "AirDrop" (internal codename **mosey**) in Quick Share requires a
-specific Wi-Fi interface named `wonder` to be present on the device. The
-`mosey_server` native service communicates with this interface through the
-Linux `cfg80211`/`nl80211` subsystem.
-
-The full boot sequence:
+### From boot
 
 ```
 Boot
- └─ init parses mosey.rc
-     └─ starts mosey_server (NET_ADMIN, NET_RAW caps)
-         ├─ registers "com.google.pixel.service.IService/default" with servicemanager
-         ├─ sends NL80211_CMD_NEW_INTERFACE to create "wonder0" (MONITOR mode)
-         ├─ sets channel 149 / 5745 MHz via NL80211_CMD_SET_CHANNEL
-         ├─ sends NL80211 vendor commands (vendor_id=0x1A11):
-         │   ├─ subcmd 1: set_frequency
-         │   ├─ subcmd 2: set_filter
-         │   ├─ subcmd 3: set_fixed_tx_rate
-         │   ├─ subcmd 4: set_reg
-         │   └─ subcmd 5: get_if_mac_addr → reads 6-byte MAC
-         └─ opens PF_PACKET / TPACKET_V3 on wonder0 for 802.11 frame I/O
+ └─ post-fs-data.sh   bind the patched firmware over the stock file, mount MoseyApp, its permissions,
+ │                    the service declaration; set the One UI version value; count the boot
+ └─ service.sh        create radiotap0, keep mosey_server running with the library preloaded
+ │                    after the first unlock: enable the Google Play services flag
+ └─ helpers           monitor-mode watchdog, module status, received-video tools
 ```
 
-On Pixel 9 / 10, this chain works natively via the BCM4398 chip's
-`wondertap` mechanism inside `bcmdhd`. On older Pixels (7/8) and non-Pixel
-devices, this project provides the missing pieces:
+Nothing uses the radio until a share session starts.
 
-- **`wonder_mosey_wild.ko`** — a standalone virtual mac80211 driver that
-  creates the `wonder` phy and handles all vendor commands natively.
-- **SELinux policy** — extracted from Pixel 10, injected via KSU `sepolicy.rule`.
-- **`mosey.rc`** — init service definition, overlaid via KSU module.
+## 3. What a share session does
 
----
+1. **Wake.** You open Quick Share, or a sender's Bluetooth announcement wakes MoseyApp.
+2. **Leave Wi-Fi.** AirDrop needs the radio on its own channel, so the phone disconnects. If MoseyApp
+   lacks the permission to stop autojoin (seen on a ROM with its own copy of the app), the library does
+   it itself.
+3. **Arm.** The library waits 2 s, tunes to channel 149 at 80 MHz, stops Android's Wi-Fi scans and arms
+   monitor mode. Armed sooner after the disconnect, the radio delivered mostly damaged frames. Scans
+   would pull it off the channel: the peer would not appear, or a transfer would stall every second. If
+   nothing at all arrives, the radio is armed again.
+4. **Find each other.** The daemon joins the AWDL schedule, creates `mosey0` and advertises over mDNS.
+   On one measurement the iPhone appeared about 3.7 s after the search began.
+5. **Transfer** over IPv6 on `mosey0`.
 
-## 3. Full modification tree
+   **Receiving.** The firmware passes every frame on the channel to the host and the daemon picks out
+   AWDL. Before an Apple device aggregates frames (A-MPDU) it asks for a Block Ack agreement. Monitor
+   mode drops that request before the firmware's own code sees it, so the library reads it and hands it
+   back to the firmware, which creates an entry for the peer and answers. This is done only while data
+   comes in: done during sending, it stalled the transfer. The app's capture ring is raised from 4 to
+   64 MiB, and the app is moved out of its memory cgroup, where memory pressure shrank the TCP window
+   for about a second at a time.
 
-The following tree lists every layer that must be modified or provided to
-bring AirDrop online, from high-level feature flags down to the modem driver.
-Items marked ✅ are handled by this module; ⚠️ indicates partial / in-progress;
-❌ indicates not yet implemented.
+   **Sending.** The stock driver only queues packets for a connected interface, so the firmware reports
+   a link to it (an event Android ignores). A firmware hook takes the packets from the normal transmit
+   path and injects them. The driver rejects packets over 1600 bytes, so a bundle of up to seven
+   (A-MSDU) is cut into normal-sized pieces by the library and chained back together by the firmware.
+   Every 0.3 s the library compares acknowledgements with the peer's replies to transmit requests and
+   raises or lowers the rate (up to VHT MCS 9) and the bundle size.
+6. **End.** Monitor mode is disarmed, scans are allowed again and the MAC address restored. A few
+   seconds later, if no new session has started, the last network is joined again.
 
-```
-AirDrop (mosey Quick Share) — Full Stack
-│
-├── [Layer 0] Phenotype / Feature Flags                          ✅
-│   ├── pixel_experience_YYYY.xml
-│   │   └── com.google.android.feature.PIXEL_XXXX_EXPERIENCE
-│   │       declares the device as Pixel-class to GMS
-│   ├── phenotype.db
-│   │   └── NearbyShare / QuickShare feature gates
-│   └── payload/pixel_experience_*.xml
-│       └── injected via KSU module overlay (install.sh)
-│
-├── [Layer 1] APK / GMS                                          ✅ (GMS managed)
-│   ├── com.google.android.gms — Nearby/Quick Share core service
-│   ├── com.google.android.apps.nearby.sharewidget — Quick Share UI
-│   └── MoseyApp — vendor Quick Share extension APK
-│
-├── [Layer 2] Native Binary                                      ✅
-│   └── /vendor/bin/mosey_server
-│       ├── Language: Rust (embedded source path confirms)
-│       ├── Links: libbinder_ndk, liblog, libc, libdl
-│       └── Binder service: "com.google.pixel.service.IService/default"
-│
-├── [Layer 3] Init / Service Management                          ✅
-│   └── /vendor/etc/init/mosey.rc
-│       ├── on boot: start mosey_server
-│       ├── user system, group system inet
-│       └── capabilities: NET_ADMIN NET_RAW
-│
-├── [Layer 4] SELinux Policy                                     ✅ (partial)
-│   ├── vendor_service_contexts
-│   │   └── maps "com.google.pixel.service.IService/default" → mosey_service
-│   ├── vendor_sepolicy.cil
-│   │   └── allow rules: mosey_server domain permissions
-│   ├── vendor_file_contexts
-│   │   └── /vendor/bin/mosey_server → u:object_r:mosey_exec:s0
-│   ├── product_sepolicy.cil
-│   │   └── mosey_app domain, typeattributeset rules
-│   ├── system_ext_sepolicy.cil
-│   │   └── system_ext mosey rules
-│   ├── system_ext_seapp_contexts
-│   │   └── app package → SELinux domain mapping
-│   └── 202504.cil
-│       └── API-level compatibility mapping (API 36 / Android 16)
-│
-├── [Layer 5] Wi-Fi Interface ("wonder" phy)                    ⚠️ (build in progress)
-│   ├── cfg80211 phy named "wonder"
-│   │   └── renamed via: iw phy phyN set name wonder
-│   ├── wonder0 — MONITOR mode interface (NL80211_CMD_NEW_INTERFACE)
-│   ├── channel: 149 / 5745 MHz (5 GHz band)
-│   └── NL80211 vendor commands (vendor_id = 0x001A11):
-│       ├── subcmd 1: set_frequency  → noop (return 0)
-│       ├── subcmd 2: set_filter     → noop (return 0)
-│       ├── subcmd 3: set_fixed_tx_rate → noop (return 0)
-│       ├── subcmd 4: set_reg        → noop (return 0)
-│       └── subcmd 5: get_if_mac_addr → returns 6-byte MAC via NL attr
-│
-├── [Layer 6] Kernel Module                                      ⚠️ (build in progress)
-│   │
-│   ├── Option A — Native (Samsung wonder.ko) [Pixel 9+, S24 Exynos only]
-│   │   ├── BCM wondertap interface to bcmdhd driver
-│   │   ├── Requires: "wondertap-provider" DT phandle in device tree
-│   │   ├── Requires: BCM4398 chip + bcmdhd with wondertap symbols
-│   │   └── Available pre-built: kernel 6.1.145 (Pixel 9), 6.1.157 (S24 Exynos)
-│   │
-│   └── Option B — Standalone (wonder_mosey_wild.ko) ← THIS PROJECT
-│       ├── Virtual mac80211 driver, no hardware dependency
-│       ├── Satisfies full NL80211 init sequence natively
-│       ├── Kernel: android14-6.1-2025-09 + Wild KSU patches
-│       ├── vermagic: 6.1.145-android14-11-Wild-Exclusive
-│       └── Runs on any KSU/Magisk-rooted device (virtual phy, no real RF)
-│
-└── [Layer 7] Wi-Fi Driver / Modem Firmware                     device-specific
-    ├── BCM4398 (Pixel 9/10, Samsung Galaxy S24 Exynos)
-    │   ├── bcmdhd4390.ko with native wondertap
-    │   └── Full RF: real 802.11 frame TX/RX via wonder0
-    ├── BCM4389 (Pixel 7/8, Pixel Fold)
-    │   ├── bcmdhd without native wondertap
-    │   └── wonder_mosey_wild.ko provides virtual phy (no real RF)
-    ├── Qualcomm FastConnect (Samsung S24/S25 Snapdragon, OnePlus, etc.)
-    │   └── No wondertap; standalone virtual phy only via this module
-    └── MediaTek MT7925 (OPPO Find X8, Vivo X200, Xiaomi 15)
-        └── No wondertap; standalone virtual phy only via this module
-```
+### Received videos
 
----
+MoseyApp writes a received iPhone video again in full to add the location in the form Android reads. On
+a large video that outlasted Quick Share's patience and the transfer "failed" at 100 %. `videoflag`
+switches the rewrite off in the flag file the app reads, and `mp4loc` adds the location by appending a
+new index (`moov`) to the file, leaving the media data in place.
 
-## 4. Supported devices & Wi-Fi modems
+## 4. Full modification tree
 
-> **Column key**
-> - **Native wonder** — device ships with BCM wondertap support in bcmdhd + wonder.ko
-> - **Virtual phy** — `wonder_mosey_wild.ko` can provide the wonder interface (no real RF)
-> - **mosey_server** — binary sourced from Pixel 10 vendor image; SELinux transplant required on all non-Pixel-10 devices
-
-### Google Pixel
-
-| Device name | Codename | SoC | Wi-Fi module | Native wonder | Virtual phy | Note |
-|------------|-------------|-----|-----------|:---:|:---:|------------|
-| Pixel 10 Pro XL | mustang | Tensor G5 | BCM4398 |  ✅ | ✅ | Oficiall support |
-| Pixel 10 Pro | blazer | Tensor G5 | BCM4398 | ✅ | ✅ | Oficiall support  |
-| Pixel 10 | frankel | Tensor G5 | BCM4398 |  ✅ | ✅ | Oficiall support |
-| Pixel 9 Pro XL | komodo | Tensor G4 | BCM4390 |  ✅ | ✅ | Oficiall support, bcmdhd4390.ko has wondertap |
-| Pixel 9 Pro | caiman | Tensor G4 | BCM4390 |  ✅ | ✅ | Oficiall support, bcmdhd4390.ko has wondertap |
-| Pixel 9 Pro Fold | comet | Tensor G4 | BCM4390 |  ✅ | ✅ | Oficiall support, bcmdhd4390.ko has wondertap |
-| Pixel 9 | tokay | Tensor G4 | BCM4390 | ✅ | ✅ | Oficiall support  |
-| Pixel 9a | tegu | Tensor G4 | BCM4389 | ❌ | ? | – |
-| Pixel 8 Pro | husky | Tensor G3 | BCM4389 |  ❌ | ✅ | Main target |
-| Pixel 8 | shiba | Tensor G3 | BCM4389 | ❌ | ✅ | – |
-| Pixel 8a | akita | Tensor G3 | BCM4383 | ❌ | ✅ | – |
-| Pixel 7 Pro | cheetah | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel 7 | panther | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel 7a | lynx | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel Fold | felix | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-
-### Samsung Galaxy S
-
-| Device name  | SoC | Wi-Fi module |  Native wonder | Virtual phy | Note |
-|------------|-----|-----------|:---:|:---:|------------|
-| Galaxy S24 |  Exynos 2400 | BCM4398 | ✅ | ✅ | wonder.ko kernel 6.1.157 found|
-| Galaxy S24+| Exynos 2400 | BCM4398 |  ✅ | ✅ | Same as S24 Exynos |
-| Galaxy S24 |  Snapdragon 8 Gen 3 | Qualcomm WCN685x |  ✅ | ✅ | – |
-| Galaxy S24+ | Snapdragon 8 Gen 3 | Qualcomm WCN685x | | ✅ | ✅ | — |
-| Galaxy S24 Ultra |  Snapdragon 8 Gen 3 | Qualcomm WCN685x |  ✅ | ✅ | – |
-| Galaxy S25 |  Snapdragon 8 Elite | Qualcomm FastConnect 7900 | ✅ | ✅ | – |
-| Galaxy S25+ |  Snapdragon 8 Elite | Qualcomm FastConnect 7900 | ✅ | ✅ | — |
-| Galaxy S25 Ultra | Snapdragon 8 Elite | Qualcomm FastConnect 7900 |  ✅ | ✅ | — |
-
-### BBK
-
-| Device | SoC | Wi-Fi module |  Native wonder | Virtual phy | Note |
-|------------|-----|-----------|:---:|:---:|------------|
-| Vivo X300 Pro | Dimensity 9500 | MediaTek MT6993 | ✅ | ✅ | — |
-| OPPO Find X8 Pro | Dimensity 9400 | MediaTek MT7925 | ✅ | ✅ | — |
-| OPPO Find X8 Ultra | Dimensity 9400 | MediaTek MT7925 | ✅ | ✅ | — |
-
-> **Note on virtual phy**: `wonder_mosey_wild.ko` creates a valid `wonder0` interface and satisfies
-> `mosey_server`'s full NL80211 init sequence. However, without native BCM wondertap, real
-> 802.11 frame I/O will not work — proximity discovery via 802.11 scanning is unavailable.
-> BLE-based discovery may still function. This is the current limitation of all non-BCM devices.
-
----
-
-## 5. Key files location table
-
-Files relevant to mosey — sourced from the Pixel 10 vendor image unless noted.
-All paths are device-side (post-overlay).
-
-| File | Partition | Device Path | Purpose | Source |
-|------|-----------|-------------|---------|--------|
-| `mosey_server` | vendor | `/vendor/bin/mosey_server` | Native AirDrop service binary (Rust) | Pixel 10 factory image |
-| `mosey.rc` | vendor | `/vendor/etc/init/mosey.rc` | init service definition | Pixel 10 / this module |
-| `vendor_service_contexts` | vendor | `/vendor/etc/selinux/vendor_service_contexts` | Binder service → SELinux type mapping | Pixel 10 vendor image |
-| `vendor_sepolicy.cil` | vendor | `/vendor/etc/selinux/vendor_sepolicy.cil` | mosey_server allow rules | Pixel 10 vendor image |
-| `vendor_file_contexts` | vendor | `/vendor/etc/selinux/vendor_file_contexts` | `/vendor/bin/mosey_server` file label | Pixel 10 vendor image |
-| `product_sepolicy.cil` | product | `/product/etc/selinux/product_sepolicy.cil` | mosey_app domain rules | Pixel 10 product image |
-| `system_ext_sepolicy.cil` | system_ext | `/system_ext/etc/selinux/system_ext_sepolicy.cil` | system_ext mosey rules | Pixel 10 system_ext |
-| `system_ext_seapp_contexts` | system_ext | `/system_ext/etc/selinux/system_ext_seapp_contexts` | App package → SELinux domain | Pixel 10 system_ext |
-| `202504.cil` | system | `/system/etc/selinux/mapping/202504.cil` | API 36 / Android 16 compat mapping | Pixel 10 system image |
-| `compatibility_matrix.xml` | system | `/system/compatibility_matrix.device.xml` | HAL + kernel compat requirements | Pixel 10 system image |
-| `pixel_experience_YYYY.xml` | system | `/system/etc/permissions/pixel_experience_YYYY.xml` | GMS feature declarations | This module (`payload/`) |
-| `sepolicy.rule` | module | `$MODDIR/sepolicy.rule` | KSU runtime policy additions | This module |
-| `wonder_mosey_wild.ko` | vendor | `/vendor/lib/modules/wonder_mosey_wild.ko` | Virtual wonder phy kernel module | Built by `build.sh` |
-| `rename_phy` | vendor | `/vendor/bin/rename_phy` | NL80211 phy rename utility (static aarch64) | Built by `build.sh` |
-| `mosey_server.pid` | data | `/data/adb/mosey-extended/mosey_server.pid` | Runtime PID file | service.sh |
-| `service.log` | data | `/data/adb/mosey-extended/service.log` | Module boot log | service.sh |
-| `mosey_server.log` | data | `/data/adb/mosey-extended/mosey_server.log` | mosey_server stdout/stderr | service.sh |
-
-### Module file tree (KSU/Magisk overlay)
+Everything the module changes, from feature flags down to the radio. Nothing is written to a system
+partition or the kernel.
 
 ```
-module root/
-├── module.prop
-├── service.sh                    ← boot-time launcher
-├── sepolicy.rule                 ← runtime SELinux rules
-├── customize.sh                  ← install-time setup
-├── uninstall.sh
-├── payload/
-│   └── pixel_experience_*.xml    ← GMS feature flags by year
-├── system/
-│   └── vendor/
-│       ├── bin/
-│       │   ├── mosey_server      ← from Pixel 10 vendor image
-│       │   └── rename_phy        ← built by build.sh
-│       ├── etc/
-│       │   └── init/
-│       │       └── mosey.rc
-│       └── lib/
-│           └── modules/
-│               └── wonder_mosey_wild.ko   ← built by build.sh
-└── agy/
-    ├── ksu_wonder_module/
-    │   └── mosey_wonder/
-    │       ├── wonder_mosey_wild.c    ← kernel module source
-    │       ├── Dockerfile.kmod        ← build environment
-    │       ├── build.sh               ← one-command builder
-    │       ├── Kbuild
-    │       └── rename_phy.c
-    └── native_poc/
-        └── native_poc_docs.md         ← BCM wondertap research
+├─ [0] Feature switches
+│   ├─ Google Play services flag 45704091 (com.google.android.gms.nearby)   mosey_flag.sh
+│   ├─ MoseyApp flag 45832977 off (video rewrite)                           tools/videoflag.c
+│   ├─ ro.build.version.sep -> 180500, so Quick Share offers Apple sharing  post-fs-data.sh
+│   └─ Pixel experience feature files                                       payload/
+├─ [1] Apps
+│   ├─ MoseyApp as a privileged app, with its permission allowlists
+│   └─ Google Play services and Samsung Quick Share: used as installed
+├─ [2] Daemon
+│   └─ mosey_server: radiotap backend selected; retaa -> ret and ldapr -> ldar so that it runs
+│      on the S10's CPU                                                     patch_mosey_server.py
+├─ [3] Service and policy
+│   ├─ supervised by service.sh (not by init), in the root manager's SELinux domain
+│   ├─ vendor_service_contexts: this device's file plus one line for IMoseyService
+│   ├─ VINTF manifest fragment
+│   └─ sepolicy.rule
+├─ [4] Library                                                              moseynex.c
+├─ [5] Wi-Fi firmware                                                       nexmon/
+└─ [6] Kernel and Wi-Fi driver: unchanged
 ```
 
----
+## 5. Firmware patches
 
-## 6. Current status
+Built on nexmon's patches for BCM4375B1 18.41.117 STA (monitor mode, injection).
 
-| Component | Status | Notes |
-|-----------|--------|-------|
-| mosey_server binary (Pixel 10) | ✅ Extracted | In `system/vendor/bin/mosey_server` |
-| mosey.rc init definition | ✅ Working | `system/vendor/etc/init/mosey.rc` |
-| SELinux policy (KSU sepolicy.rule) | ✅ Working | Minimal allow rules; full CIL files still needed for production |
-| Pixel Experience feature flags | ✅ Working | `payload/pixel_experience_*.xml` injected |
-| `wonder_mosey_wild.ko` (virtual phy) | ⚠️ Building | Build6 in progress; target vermagic: `6.1.145-android14-11-Wild-Exclusive` |
-| service.sh boot launcher | ✅ Working | Waits for `sys.boot_completed`, starts mosey_server |
-| phy rename (`iw phy phyN set name wonder`) | ⚠️ Pending ko | Waits for `wonder_mosey_wild.ko` to expose `phy_index` |
-| Native BCM wondertap (Pixel 7/8) | ❌ Blocked | No wonder.ko for kernel 5.10/5.15; standalone module is the workaround |
-| Full 802.11 frame I/O | ❌ Not yet | Requires real BCM4398 hardware path (Pixel 9+ only) |
-| Non-Pixel devices | 🔬 Research | Theoretically works with KSU + virtual phy; untested |
+| Patch | Adds |
+|---|---|
+| `inject-rate.patch` | The rate given with each injected frame is used, on the voice queue |
+| `datapath.patch` | Frames from the normal transmit path are injected while monitor mode is on; two packets become one A-MSDU; a link report so the driver queues them |
+| `ampdu.patch` | ioctl `0x631`: Block Ack frames from the host reach the firmware; a station entry for the peer, removed when monitor mode ends |
 
-**Active development target**: Pixel 8 Pro (husky) running Wild KSU
-(`6.1.145-android14-11-Wild-Exclusive`).
+Monitor mode is switched with ioctl `0x613`. The patched image is bound over
+`/vendor/firmware/bcmdhd_sta.bin_b1` at boot and only if the stock file matches.
 
----
+## 6. Supported devices
 
-## 7. Build: wonder\_mosey\_wild.ko
+| Device | Wi-Fi | State |
+|---|---|---|
+| Galaxy S10e (SM-G970N), ArtisanROM + ArtisanKRNL 3.1.5 | BCM4375B1 | The one device these releases are tried on |
+| Galaxy S10 / S10+ / S10 5G, Exynos 9820 | BCM4375B1 | Untested; should need the same firmware |
+| Galaxy S20 series with BCM4375B1 18.41.117, including SM8250 | BCM4375B1 | Not in these releases. Worked on in [ssch71's fork](https://github.com/ssch71/mosey-extended/tree/s20-support) (`s20-support`); not verified here |
+| Snapdragon Galaxy S10 | Qualcomm | Cannot work: the patches are for the Broadcom chip |
+| Pixel and others | | See the [original project](README_UPSTREAM.md) |
 
-The kernel module is built inside Docker against the exact kernel source
-that Wild KSU uses, so the vermagic matches byte-for-byte.
+Required: Android 16 or newer with One UI, the stock 18.41.117 STA firmware, KernelSU (tested with
+KernelSU Next), Google Play services and a Samsung Quick Share with Apple sharing (tested: 13.9.10.5).
+The installer checks these and stops without changing anything if one fails.
 
-### Prerequisites
+**Want support for another device?** Open a [GitHub issue](https://github.com/wnsdn517/mosey-extended/issues) with the module's bug report.
+Flashing the zip is enough to make one: when the installation stops, the installer saves
+`Download/mosey-report.tar.gz`. Attach that file (see
+[Logs and troubleshooting](#9-logs-and-troubleshooting)). Please note that **not every device can be
+made to work**.
 
-- Docker Desktop (macOS / Linux)
-- 20 GB free disk space (Docker image is ~8 GB; first build ~15–25 min)
+## 7. Install and use
 
-### Build
+1. Flash the zip from the [latest release](https://github.com/wnsdn517/mosey-extended/releases/latest)
+   and reboot.
+2. In Quick Share settings, turn on **Share with Apple devices**.
+3. Set AirDrop on the Apple device to receive from everyone, with its screen on.
+4. **Send:** share a file, choose the Apple device, accept on it. **Receive:** open Quick Share, then
+   AirDrop to the phone. Files arrive in `Download/Quick Share`.
 
-```bash
-cd agy/ksu_wonder_module/mosey_wonder
-bash build.sh
-# Output: <repo-root>/out/wonder_mosey_wild.ko
-# Expected: [+] vermagic: 6.1.145-android14-11-Wild-Exclusive SMP preempt mod_unload modversions aarch64
-```
+The module list shows `[working]` when every part is running (not that a transfer has been checked), or
+`[waiting:…]` until the first unlock.
 
-Subsequent builds use the Docker layer cache and take ~30 seconds.
+**Speed**, one S10e and one iPhone, about 108 MB, mostly one run each: sending about 9 MB/s and
+receiving up to about 12 MB/s with the iPhone off its router; about 3.5 MB/s sending with it on a 5 GHz
+router. Leave the router with the Wi-Fi button in the iPhone's Control Center (not by turning Wi-Fi off
+in Settings): a connected iPhone listens on the AirDrop channel only part of the time.
 
-### Kernel environment (Dockerfile.kmod)
+**Uninstall:** remove the module and reboot. After the first unlock it also removes the Play services
+flag it set, the battery exemption it gave MoseyApp, and its own files.
 
-| Item | Value |
-|------|-------|
-| Base image | `ubuntu:noble` |
-| Compiler | `clang-17` / `LLVM=1` (required for `CONFIG_KCFI_CLANG=y`) |
-| Kernel manifest | `android.googlesource.com/kernel/manifest` branch `common-android14-6.1-2025-09` |
-| Wild KSU patch | `WildKernels/kernel_patches` — `ksun-5a4a718-susfs-f7ae19ef-gki-android14-6.1.patch` |
-| EXTRAVERSION | `-android14-11` (injected via `sed` into kernel `Makefile`) |
-| CONFIG\_LOCALVERSION | `-Wild-Exclusive` (set via hardcoded `setlocalversion` script) |
-| Target vermagic | `6.1.145-android14-11-Wild-Exclusive SMP preempt mod_unload modversions aarch64` |
+## 8. Settings
 
-### Building for other kernel versions
+**You do not need any of these.** Everything works with no file at all. They are for when something goes
+wrong, or for testing.
 
-| Target device | Kernel | Manifest branch | Change in Dockerfile |
-|---------------|--------|-----------------|----------------------|
-| Pixel 8 / 8 Pro (stock) | 5.15 | `android14-5.15` | Update branch + EXTRAVERSION |
-| Pixel 7 / 7 Pro | 5.10 | `android13-5.10` | Update branch + EXTRAVERSION |
-| Pixel 9 / 10 | 6.1 | `android14-6.1-2025-09` | Same as Wild KSU (no patch needed) |
-| Samsung S24 | 6.1 | Check Samsung kernel source | Different EXTRAVERSION / CONFIG\_LOCALVERSION |
-
----
-
-## 8. Deployment & service.sh integration
-
-### Push and load manually
-
-```bash
-adb push out/wonder_mosey_wild.ko /data/local/tmp/
-adb shell su -c 'insmod /data/local/tmp/wonder_mosey_wild.ko'
-
-# Verify:
-adb shell dmesg | grep wonder_mosey_wild
-# Expected: wonder_mosey_wild: phy2  MAC=6a:b0:5d:c7:27:3d  →  iw phy phy2 set name wonder
-
-# Rename phy:
-WPHY=$(adb shell su -c 'cat /sys/module/wonder_mosey_wild/parameters/phy_index')
-adb shell su -c "iw phy phy${WPHY} set name wonder"
-```
-
-### service.sh integration snippet
-
-Add this block **before** the mosey_server launch in `service.sh`:
+Each setting is a file in `/data/adb/mosey-extended/`. Create it to switch it on, delete it to go back.
+In a root shell:
 
 ```sh
-WONDER_KO="$MODDIR/system/vendor/lib/modules/wonder_mosey_wild.ko"
-if [ -f "$WONDER_KO" ]; then
-    insmod "$WONDER_KO"
-    /system/bin/sleep 1
-    WPHY=$(cat /sys/module/wonder_mosey_wild/parameters/phy_index 2>/dev/null)
-    if [ -n "$WPHY" ] && [ "$WPHY" -ge 0 ] 2>/dev/null; then
-        iw phy phy${WPHY} set name wonder
-    fi
-fi
+cd /data/adb/mosey-extended
+touch no_rx_ampdu         # on
+rm no_rx_ampdu            # off
+echo off > amsdu          # a setting that holds a value
 ```
 
-> **Wild KSU warning**: Wild KSU's `service.sh` executor strips standalone
-> `#` comment lines before running the script. Do not add comment-only lines.
-
-### Module parameters
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `mac_addr` | `6a:b0:5d:c7:27:3d` | MAC address returned for NL80211 vendor subcmd 5. Must be locally-administered (U/L bit set). |
-| `phy_index` | read-only | phy index assigned by cfg80211. Read via `/sys/module/wonder_mosey_wild/parameters/phy_index` to call `iw phy phyN set name wonder`. |
-
-Example with custom MAC:
-
-```bash
-insmod wonder_mosey_wild.ko mac_addr=02:ab:cd:ef:12:34
-```
-
----
-
-## 9. Known limitations
-
-1. **No real 802.11 RF on Pixel 7/8**: `wonder_mosey_wild.ko` creates a virtual
-   phy. The `wonder0` interface exists and mosey_server's init sequence
-   completes, but no actual 802.11 frames are transmitted or received. Proximity
-   discovery via 802.11 scanning will not work. BLE-based discovery is unaffected.
-
-2. **SELinux partial coverage**: `sepolicy.rule` provides the minimal rules for
-   mosey_server to start. The full vendor CIL policy from Pixel 10 is not yet
-   integrated. Some binder calls or capabilities may fail silently in enforcing
-   mode.
-
-3. **mosey_server binary source**: The binary must be sourced independently from
-   a Pixel 10 vendor factory image. It is not redistributed in this module.
-
-4. **BCM4389 wondertap**: No wonder.ko for kernel 5.10 or 5.15 exists in any
-   public repo. This is the fundamental blocker for a native BCM4389 approach.
-   The standalone `wonder_mosey_wild.ko` is the only viable workaround.
-
-5. **Play Integrity**: Do not spoof `Build.DEVICE` or `Build.MODEL` to `blazer`
-   (Pixel 10). TrickyStore + PlayIntegrityFork must remain intact.
-
-6. **Non-Pixel devices**: Theoretically applicable to any Android phone with
-   KSU/Magisk. The mosey_server binary and SELinux policy are Pixel-native;
-   behavior on other OEM devices is untested and may require additional
-   vendor policy adaptation.
-
----
----
-
-<a id="русский"></a>
-
-# Русский
-
-
-> [!WARNING]
-> **ЭКСПЕРИМЕНТАЛЬНО! ПРОЕКТ В АКТИВНОЙ РАЗРАБОТКЕ!**
-> 
-> **ПРОШИВАЙТЕ ЛЮБЫЕ МОДУЛИ НА СВОЙ СТРАХ И РИСК!** Вы **ДОЛЖНЫ** понимать **все**, что делаете.  
-> Файлы предоставлены только в целях исслелдования и дебага. 
-
-## Оглавление
-
-1. [Что это такое?](#1-что-это-такое)
-2. [Как работает AirDrop (mosey) — полный стек](#2-как-работает-airdrop-mosey--полный-стек)
-3. [Полное дерево модификаций](#3-полное-дерево-модификаций)
-4. [Поддерживаемые устройства и Wi-Fi модемы](#4-поддерживаемые-устройства-и-wi-fi-модемы)
-5. [Таблица расположения ключевых файлов](#5-таблица-расположения-ключевых-файлов)
-6. [Текущий статус](#6-текущий-статус)
-7. [Сборка: wonder\_mosey\_wild.ko](#7-сборка-wonder_mosey_wildko)
-8. [Развёртывание и интеграция с service.sh](#8-развёртывание-и-интеграция-с-servicesh)
-9. [Известные ограничения](#9-известные-ограничения)
-
----
-
-## 1. Что это такое?
-
-Ранее я провёл реверс-инженеринг прошивки Pixel 10 и обнаружил
-недостающий компонент, необходимый для включения AirDrop-функциональности в
-Google Quick Share на старых устройствах Pixel — и потенциально на любом Android
-вообще. Речь идёт не просто об идентификационных файлах.
-
-Был найден нативный бинарник **`mosey_server`** (название совпадает с APK-
-расширением Quick Share). Статический анализ показывает, что это нативный
-Android-сервис, а не CLI-утилита. Он линкуется с `libbinder_ndk.so`,
-`liblog.so`, `libc.so`, `libdl.so` и содержит строку
-`AServiceManager_addService`. Встроенный путь к исходникам
-`vendor/google/services/QuickShareExtension/src/server.rs` подтверждает, что
-бинарник является частью расширения Quick Share и должен запускаться при
-загрузке системы.
-
-Бинарник пытается зарегистрировать нативный AIDL (NDK Binder) сервис через
-`AServiceManager_addService("com.google.pixel.service.IService/default")`.
-
-Начальные попытки внедрить и запустить бинарник через KSU-модуль провалились,
-потому что:
-1. `AServiceManager_addService()` проверяет больше, чем просто SELinux allow-правила.
-2. Имя сервиса обязательно должно быть сопоставлено с SELinux-типом в `vendor_service_contexts`.
-3. Без этого сопоставления регистрация завершается ошибкой `PERMISSION_DENIED` или `UNKNOWN_ERROR`.
-
-В vendor-образе Pixel 10 уже присутствуют все необходимые компоненты. Этот
-проект переносит их — вместе с виртуальным Wi-Fi-интерфейсом «wonder» — на
-любое устройство с root-доступом.
-
----
-
-## 2. Как работает AirDrop (mosey) — полный стек
-
-«AirDrop» Google (внутреннее кодовое название **mosey**) в Quick Share требует
-наличия специального Wi-Fi-интерфейса с именем `wonder`. Сервис `mosey_server`
-взаимодействует с этим интерфейсом через подсистему `cfg80211`/`nl80211`.
-
-Полная последовательность загрузки:
-
-```
-Загрузка
- └─ init разбирает mosey.rc
-     └─ запускает mosey_server (права NET_ADMIN, NET_RAW)
-         ├─ регистрирует "com.google.pixel.service.IService/default" в servicemanager
-         ├─ создаёт "wonder0" (MONITOR-режим) через NL80211_CMD_NEW_INTERFACE
-         ├─ устанавливает канал 149 / 5745 МГц через NL80211_CMD_SET_CHANNEL
-         ├─ отправляет NL80211 vendor-команды (vendor_id=0x1A11):
-         │   ├─ subcmd 1: set_frequency
-         │   ├─ subcmd 2: set_filter
-         │   ├─ subcmd 3: set_fixed_tx_rate
-         │   ├─ subcmd 4: set_reg
-         │   └─ subcmd 5: get_if_mac_addr → читает 6-байтовый MAC
-         └─ открывает PF_PACKET / TPACKET_V3 на wonder0 для I/O 802.11-фреймов
-```
-
-На Pixel 9 / 10 эта цепочка работает нативно через механизм `wondertap` чипа
-BCM4398 внутри `bcmdhd`. На старых Pixel (7/8) и не-Pixel устройствах этот
-проект предоставляет недостающие части:
-
-- **`wonder_mosey_wild.ko`** — автономный виртуальный mac80211-драйвер, создающий
-  phy `wonder` и нативно обрабатывающий все vendor-команды.
-- **SELinux-политика** — извлечена из Pixel 10, внедряется через `sepolicy.rule` KSU.
-- **`mosey.rc`** — определение init-сервиса, накладывается через KSU-модуль.
-
----
-
-## 3. Полное дерево модификаций
-
-Ниже перечислены все слои, которые необходимо изменить или предоставить для
-включения AirDrop — от высокоуровневых feature-флагов до драйвера модема.
-✅ — реализовано в модуле; ⚠️ — частично/в процессе; ❌ — не реализовано.
-
-```
-AirDrop (mosey Quick Share) — полный стек
-│
-├── [Слой 0] Phenotype / Feature Flags                           ✅
-│   ├── pixel_experience_YYYY.xml
-│   │   └── com.google.android.feature.PIXEL_XXXX_EXPERIENCE
-│   │       объявляет устройство Pixel-классом для GMS
-│   ├── phenotype.db
-│   │   └── NearbyShare / QuickShare feature gates
-│   └── payload/pixel_experience_*.xml
-│       └── внедряется через overlay KSU-модуля (install.sh)
-│
-├── [Слой 1] APK / GMS                                           ✅ (управляется GMS)
-│   ├── com.google.android.gms — ядро Nearby/Quick Share
-│   ├── com.google.android.apps.nearby.sharewidget — UI Quick Share
-│   └── MoseyApp — vendor APK-расширение Quick Share
-│
-├── [Слой 2] Нативный бинарник                                   ✅
-│   └── /vendor/bin/mosey_server
-│       ├── Язык: Rust (встроенный путь к исходникам)
-│       ├── Зависимости: libbinder_ndk, liblog, libc, libdl
-│       └── Binder-сервис: "com.google.pixel.service.IService/default"
-│
-├── [Слой 3] Init / управление сервисами                         ✅
-│   └── /vendor/etc/init/mosey.rc
-│       ├── on boot: start mosey_server
-│       ├── user system, group system inet
-│       └── capabilities: NET_ADMIN NET_RAW
-│
-├── [Слой 4] SELinux-политика                                    ✅ (частично)
-│   ├── vendor_service_contexts
-│   │   └── "com.google.pixel.service.IService/default" → mosey_service
-│   ├── vendor_sepolicy.cil
-│   │   └── allow-правила для домена mosey_server
-│   ├── vendor_file_contexts
-│   │   └── /vendor/bin/mosey_server → u:object_r:mosey_exec:s0
-│   ├── product_sepolicy.cil
-│   │   └── домен mosey_app, правила typeattributeset
-│   ├── system_ext_sepolicy.cil
-│   │   └── правила mosey для раздела system_ext
-│   ├── system_ext_seapp_contexts
-│   │   └── пакет приложения → SELinux-домен
-│   └── 202504.cil
-│       └── маппинг совместимости API 36 / Android 16
-│
-├── [Слой 5] Wi-Fi интерфейс (phy «wonder»)                     ⚠️ (сборка в процессе)
-│   ├── cfg80211 phy с именем "wonder"
-│   │   └── переименование: iw phy phyN set name wonder
-│   ├── wonder0 — MONITOR-режим (NL80211_CMD_NEW_INTERFACE)
-│   ├── канал: 149 / 5745 МГц (диапазон 5 ГГц)
-│   └── NL80211 vendor-команды (vendor_id = 0x001A11):
-│       ├── subcmd 1: set_frequency  → noop (return 0)
-│       ├── subcmd 2: set_filter     → noop (return 0)
-│       ├── subcmd 3: set_fixed_tx_rate → noop (return 0)
-│       ├── subcmd 4: set_reg        → noop (return 0)
-│       └── subcmd 5: get_if_mac_addr → возвращает 6-байтовый MAC
-│
-├── [Слой 6] Kernel-модуль                                       ⚠️ (сборка в процессе)
-│   │
-│   ├── Вариант A — нативный (Samsung wonder.ko) [только Pixel 9+, S24 Exynos]
-│   │   ├── BCM wondertap интерфейс к драйверу bcmdhd
-│   │   ├── Требует: DT-phandle "wondertap-provider" в device tree
-│   │   ├── Требует: чип BCM4398 + bcmdhd с символами wondertap
-│   │   └── Готовые бинарники: kernel 6.1.145 (Pixel 9), 6.1.157 (S24 Exynos)
-│   │
-│   └── Вариант B — автономный (wonder_mosey_wild.ko) ← ЭТОТ ПРОЕКТ
-│       ├── Виртуальный mac80211-драйвер, не требует железа
-│       ├── Нативно удовлетворяет полную NL80211 init-последовательность
-│       ├── Ядро: android14-6.1-2025-09 + патчи Wild KSU
-│       ├── vermagic: 6.1.145-android14-11-Wild-Exclusive
-│       └── Работает на любом устройстве с KSU/Magisk (виртуальный phy, без RF)
-│
-└── [Слой 7] Wi-Fi драйвер / прошивка модема                    зависит от устройства
-    ├── BCM4398 (Pixel 9/10, Samsung Galaxy S24 Exynos)
-    │   ├── bcmdhd4390.ko с нативным wondertap
-    │   └── Полный RF: реальная передача/приём 802.11-фреймов через wonder0
-    ├── BCM4389 (Pixel 7/8, Pixel Fold)
-    │   ├── bcmdhd без нативного wondertap
-    │   └── wonder_mosey_wild.ko предоставляет виртуальный phy (без RF)
-    ├── Qualcomm FastConnect (Samsung S24/S25 Snapdragon, OnePlus и др.)
-    │   └── Нет wondertap; только виртуальный phy через этот модуль
-    └── MediaTek MT7925 (OPPO Find X8, Vivo X200, Xiaomi 15)
-        └── Нет wondertap; только виртуальный phy через этот модуль
-```
-
----
-
-## 4. Поддерживаемые устройства и Wi-Fi модемы
-
-> **Пояснение к столбцам**
-> - **Нативный wonder** — устройство поставляется с BCM wondertap в bcmdhd + wonder.ko
-> - **Виртуальный phy** — `wonder_mosey_wild.ko` может предоставить wonder-интерфейс (без реального RF)
-> - **mosey_server** — бинарник из vendor-образа Pixel 10; нужен SELinux-перенос на всех не-Pixel-10 устройствах
-
-### Google Pixel
-
-| Устройство | Кодовое имя | SoC | Wi-Fi чип | Нативный wonder | Виртуальный phy | Примечания |
-|------------|-------------|-----|-----------|:---:|:---:|------------|
-| Pixel 10 Pro XL | mustang | Tensor G5 | BCM4398 |  ✅ | ✅ | Официально поддерживается |
-| Pixel 10 Pro | blazer | Tensor G5 | BCM4398 | ✅ | ✅ | Официально поддерживается |
-| Pixel 10 | frankel | Tensor G5 | BCM4398 |  ✅ | ✅ | Официально поддерживается |
-| Pixel 9 Pro XL | komodo | Tensor G4 | BCM4390 |  ✅ | ✅ | Официально поддерживается, bcmdhd4390.ko с wondertap |
-| Pixel 9 Pro | caiman | Tensor G4 | BCM4390 |  ✅ | ✅ | Официально поддерживается, bcmdhd4390.ko с wondertap |
-| Pixel 9 Pro Fold | comet | Tensor G4 | BCM4390 |  ✅ | ✅ | Официально поддерживается, bcmdhd4390.ko с wondertap |
-| Pixel 9 | tokay | Tensor G4 | BCM4390 | ✅ | ✅ | Официально поддерживается |
-| Pixel 9a | tegu | Tensor G4 | BCM4389 | ❌ | ? | – |
-| Pixel 8 Pro | husky | Tensor G3 | BCM4389 |  ❌ | ✅ | Основная цель этого проекта |
-| Pixel 8 | shiba | Tensor G3 | BCM4389 | ❌ | ✅ | – |
-| Pixel 8a | akita | Tensor G3 | BCM4383 | ❌ | ✅ | – |
-| Pixel 7 Pro | cheetah | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel 7 | panther | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel 7a | lynx | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-| Pixel Fold | felix | Tensor G2 | BCM4389 | ❌ | ✅ | – |
-
-### Samsung Galaxy S
-
-| Устройство  | SoC | Wi-Fi чип | Нативный wonder | Виртуальный phy | Примечания |
-|------------|-----|-----------|:---:|:---:|------------|
-| Galaxy S24 |  Exynos 2400 | BCM4398 | ✅ | ✅ | wonder.ko kernel 6.1.157 подтверждён |
-| Galaxy S24+| Exynos 2400 | BCM4398 |  ✅ | ✅ | Аналогично S24 Exynos |
-| Galaxy S24 |  Snapdragon 8 Gen 3 | Qualcomm WCN685x |  ✅ | ✅ | – |
-| Galaxy S24+ | Snapdragon 8 Gen 3 | Qualcomm WCN685x | | ✅ | ✅ | — |
-| Galaxy S24 Ultra |  Snapdragon 8 Gen 3 | Qualcomm WCN685x |  ✅ | ✅ | – |
-| Galaxy S25 |  Snapdragon 8 Elite | Qualcomm FastConnect 7900 | ✅ | ✅ | – |
-| Galaxy S25+ |  Snapdragon 8 Elite | Qualcomm FastConnect 7900 | ✅ | ✅ | — |
-| Galaxy S25 Ultra | Snapdragon 8 Elite | Qualcomm FastConnect 7900 |  ✅ | ✅ | — |
-
-### BBK
-
-| Устройство | SoC | Wi-Fi чип |  Нативный wonder | Виртуальный phy | Примечания |
-|------------|-----|-----------|:---:|:---:|------------|
-| Vivo X300 Pro | Dimensity 9500 | MediaTek MT6993 | ✅ | ✅ | — |
-| OPPO Find X8 Pro | Dimensity 9400 | MediaTek MT7925 | ✅ | ✅ | — |
-| OPPO Find X8 Ultra | Dimensity 9400 | MediaTek MT7925 | ✅ | ✅ | — |
-
-> **Примечание о виртуальном phy**: `wonder_mosey_wild.ko` создаёт корректный интерфейс `wonder0`
-> и удовлетворяет полную NL80211 init-последовательность `mosey_server`. Однако без нативного
-> BCM wondertap реальный I/O 802.11-фреймов не работает — обнаружение устройств через 802.11
-> недоступно. BLE-обнаружение при этом не затрагивается. Это текущее ограничение для всех
-> не-BCM устройств.
-
----
-
-## 5. Таблица расположения ключевых файлов
-
-Файлы, относящиеся к mosey — берутся из vendor-образа Pixel 10, если не указано иное.
-Все пути указаны на стороне устройства (после overlay).
-
-| Файл | Раздел | Путь на устройстве | Назначение | Источник |
-|------|--------|--------------------|------------|----------|
-| `mosey_server` | vendor | `/vendor/bin/mosey_server` | Нативный бинарник AirDrop-сервиса (Rust) | Factory image Pixel 10 |
-| `mosey.rc` | vendor | `/vendor/etc/init/mosey.rc` | Определение init-сервиса | Pixel 10 / этот модуль |
-| `vendor_service_contexts` | vendor | `/vendor/etc/selinux/vendor_service_contexts` | Маппинг Binder-сервиса → SELinux-тип | Vendor image Pixel 10 |
-| `vendor_sepolicy.cil` | vendor | `/vendor/etc/selinux/vendor_sepolicy.cil` | Allow-правила для mosey_server | Vendor image Pixel 10 |
-| `vendor_file_contexts` | vendor | `/vendor/etc/selinux/vendor_file_contexts` | SELinux-метка `/vendor/bin/mosey_server` | Vendor image Pixel 10 |
-| `product_sepolicy.cil` | product | `/product/etc/selinux/product_sepolicy.cil` | Правила домена mosey_app | Product image Pixel 10 |
-| `system_ext_sepolicy.cil` | system_ext | `/system_ext/etc/selinux/system_ext_sepolicy.cil` | Правила mosey для system_ext | system_ext Pixel 10 |
-| `system_ext_seapp_contexts` | system_ext | `/system_ext/etc/selinux/system_ext_seapp_contexts` | Маппинг пакет → SELinux-домен | system_ext Pixel 10 |
-| `202504.cil` | system | `/system/etc/selinux/mapping/202504.cil` | Маппинг совместимости API 36 / Android 16 | System image Pixel 10 |
-| `compatibility_matrix.xml` | system | `/system/compatibility_matrix.device.xml` | Требования HAL + ядро | System image Pixel 10 |
-| `pixel_experience_YYYY.xml` | system | `/system/etc/permissions/pixel_experience_YYYY.xml` | GMS feature-декларации | Этот модуль (`payload/`) |
-| `sepolicy.rule` | модуль | `$MODDIR/sepolicy.rule` | Дополнительные SELinux-правила KSU | Этот модуль |
-| `wonder_mosey_wild.ko` | vendor | `/vendor/lib/modules/wonder_mosey_wild.ko` | Виртуальный kernel-модуль wonder phy | Собирается через `build.sh` |
-| `rename_phy` | vendor | `/vendor/bin/rename_phy` | NL80211 утилита переименования phy (статическая aarch64) | Собирается через `build.sh` |
-| `mosey_server.pid` | data | `/data/adb/mosey-extended/mosey_server.pid` | PID-файл времени выполнения | service.sh |
-| `service.log` | data | `/data/adb/mosey-extended/service.log` | Лог загрузки модуля | service.sh |
-| `mosey_server.log` | data | `/data/adb/mosey-extended/mosey_server.log` | stdout/stderr mosey_server | service.sh |
-
-### Дерево файлов модуля (overlay KSU/Magisk)
-
-```
-корень модуля/
-├── module.prop
-├── service.sh                    ← загрузчик при загрузке системы
-├── sepolicy.rule                 ← runtime SELinux-правила
-├── customize.sh                  ← настройка при установке
-├── uninstall.sh
-├── payload/
-│   └── pixel_experience_*.xml    ← GMS feature-флаги по годам
-├── system/
-│   └── vendor/
-│       ├── bin/
-│       │   ├── mosey_server      ← из vendor-образа Pixel 10
-│       │   └── rename_phy        ← собирается через build.sh
-│       ├── etc/
-│       │   └── init/
-│       │       └── mosey.rc
-│       └── lib/
-│           └── modules/
-│               └── wonder_mosey_wild.ko   ← собирается через build.sh
-└── agy/
-    ├── ksu_wonder_module/
-    │   └── mosey_wonder/
-    │       ├── wonder_mosey_wild.c    ← исходник kernel-модуля
-    │       ├── Dockerfile.kmod        ← сборочное окружение
-    │       ├── build.sh               ← одной командой
-    │       ├── Kbuild
-    │       └── rename_phy.c
-    └── native_poc/
-        └── native_poc_docs.md         ← исследование BCM wondertap
-```
-
----
-
-## 6. Текущий статус
-
-| Компонент | Статус | Примечания |
-|-----------|--------|------------|
-| Бинарник mosey_server (Pixel 10) | ✅ Извлечён | В `system/vendor/bin/mosey_server` |
-| Определение init mosey.rc | ✅ Работает | `system/vendor/etc/init/mosey.rc` |
-| SELinux-политика (sepolicy.rule KSU) | ✅ Работает | Минимальные allow-правила; полные CIL-файлы нужны для продакшена |
-| Feature-флаги Pixel Experience | ✅ Работают | `payload/pixel_experience_*.xml` внедряются |
-| `wonder_mosey_wild.ko` (виртуальный phy) | ⚠️ Сборка | Build6 в процессе; целевой vermagic: `6.1.145-android14-11-Wild-Exclusive` |
-| Загрузчик service.sh | ✅ Работает | Ждёт `sys.boot_completed`, запускает mosey_server |
-| Переименование phy | ⚠️ Ожидает .ko | Ждёт готовности `wonder_mosey_wild.ko` для чтения `phy_index` |
-| Нативный BCM wondertap (Pixel 7/8) | ❌ Заблокирован | Нет wonder.ko для ядра 5.10/5.15; автономный модуль — обходной путь |
-| Полный I/O 802.11-фреймов | ❌ Пока нет | Требует настоящего BCM4398 (только Pixel 9+) |
-| Не-Pixel устройства | 🔬 Исследование | Теоретически работает с KSU + виртуальный phy; не тестировалось |
-
-**Активная цель разработки**: Pixel 8 Pro (husky) с Wild KSU
-(`6.1.145-android14-11-Wild-Exclusive`).
-
----
-
-## 7. Сборка: wonder\_mosey\_wild.ko
-
-Kernel-модуль собирается внутри Docker на точном исходном коде ядра,
-который использует Wild KSU, — чтобы vermagic совпадал побайтово.
-
-### Требования
-
-- Docker Desktop (macOS / Linux)
-- 20 ГБ свободного места (образ Docker ~8 ГБ; первая сборка ~15–25 мин)
-
-### Сборка
-
-```bash
-cd agy/ksu_wonder_module/mosey_wonder
-bash build.sh
-# Результат: <корень репо>/out/wonder_mosey_wild.ko
-# Ожидаемое: [+] vermagic: 6.1.145-android14-11-Wild-Exclusive SMP preempt mod_unload modversions aarch64
-```
-
-Последующие сборки используют кэш слоёв Docker и занимают ~30 секунд.
-
-### Окружение сборки (Dockerfile.kmod)
-
-| Параметр | Значение |
-|----------|----------|
-| Базовый образ | `ubuntu:noble` |
-| Компилятор | `clang-17` / `LLVM=1` (требуется для `CONFIG_KCFI_CLANG=y`) |
-| Манифест ядра | `android.googlesource.com/kernel/manifest` ветка `common-android14-6.1-2025-09` |
-| Патч Wild KSU | `WildKernels/kernel_patches` — `ksun-5a4a718-susfs-f7ae19ef-gki-android14-6.1.patch` |
-| EXTRAVERSION | `-android14-11` (внедряется через `sed` в `Makefile` ядра) |
-| CONFIG\_LOCALVERSION | `-Wild-Exclusive` (задаётся hardcoded-скриптом `setlocalversion`) |
-| Целевой vermagic | `6.1.145-android14-11-Wild-Exclusive SMP preempt mod_unload modversions aarch64` |
-
-### Сборка для других версий ядра
-
-| Целевое устройство | Ядро | Ветка манифеста | Изменение в Dockerfile |
-|--------------------|------|-----------------|------------------------|
-| Pixel 8 / 8 Pro (сток) | 5.15 | `android14-5.15` | Обновить ветку + EXTRAVERSION |
-| Pixel 7 / 7 Pro | 5.10 | `android13-5.10` | Обновить ветку + EXTRAVERSION |
-| Pixel 9 / 10 | 6.1 | `android14-6.1-2025-09` | То же, что Wild KSU (патч не нужен) |
-| Samsung S24 | 6.1 | Исходники ядра Samsung | Другой EXTRAVERSION / CONFIG\_LOCALVERSION |
-
----
-
-## 8. Развёртывание и интеграция с service.sh
-
-### Ручная загрузка и проверка
-
-```bash
-adb push out/wonder_mosey_wild.ko /data/local/tmp/
-adb shell su -c 'insmod /data/local/tmp/wonder_mosey_wild.ko'
-
-# Проверка:
-adb shell dmesg | grep wonder_mosey_wild
-# Ожидаемое: wonder_mosey_wild: phy2  MAC=6a:b0:5d:c7:27:3d  →  iw phy phy2 set name wonder
-
-# Переименование phy:
-WPHY=$(adb shell su -c 'cat /sys/module/wonder_mosey_wild/parameters/phy_index')
-adb shell su -c "iw phy phy${WPHY} set name wonder"
-```
-
-### Блок для service.sh
-
-Добавить **перед** запуском mosey_server:
-
-```sh
-WONDER_KO="$MODDIR/system/vendor/lib/modules/wonder_mosey_wild.ko"
-if [ -f "$WONDER_KO" ]; then
-    insmod "$WONDER_KO"
-    /system/bin/sleep 1
-    WPHY=$(cat /sys/module/wonder_mosey_wild/parameters/phy_index 2>/dev/null)
-    if [ -n "$WPHY" ] && [ "$WPHY" -ge 0 ] 2>/dev/null; then
-        iw phy phy${WPHY} set name wonder
-    fi
-fi
-```
-
-> **Предупреждение Wild KSU**: исполнитель `service.sh` в Wild KSU удаляет
-> строки, содержащие только символ `#` (комментарии), перед запуском скрипта.
-> Не добавляйте строки, состоящие исключительно из комментария.
-
-### Параметры модуля
-
-| Параметр | По умолчанию | Описание |
-|----------|--------------|----------|
-| `mac_addr` | `6a:b0:5d:c7:27:3d` | MAC-адрес, возвращаемый NL80211 vendor subcmd 5. Должен быть locally-administered (бит U/L установлен). |
-| `phy_index` | только чтение | Индекс phy, назначенный cfg80211. Читается через `/sys/module/wonder_mosey_wild/parameters/phy_index` для вызова `iw phy phyN set name wonder`. |
-
-Пример с пользовательским MAC:
-
-```bash
-insmod wonder_mosey_wild.ko mac_addr=02:ab:cd:ef:12:34
-```
-
----
-
-## 9. Известные ограничения
-
-1. **Нет реального 802.11 RF на Pixel 7/8**: `wonder_mosey_wild.ko` создаёт
-   виртуальный phy. Интерфейс `wonder0` существует и init-последовательность
-   `mosey_server` завершается успешно, но реальные 802.11-фреймы не передаются
-   и не принимаются. Обнаружение устройств через 802.11-сканирование не
-   работает. BLE-обнаружение при этом не затрагивается.
-
-2. **Частичное покрытие SELinux**: `sepolicy.rule` обеспечивает минимальный
-   набор правил для запуска mosey_server. Полная vendor CIL-политика из Pixel
-   10 ещё не интегрирована. Некоторые binder-вызовы или capabilities могут
-   молча не работать в enforcing-режиме.
-
-3. **Источник бинарника mosey_server**: Бинарник необходимо самостоятельно
-   извлечь из factory-образа vendor Pixel 10. В этом модуле он не
-   распространяется.
-
-4. **BCM4389 wondertap**: Wonder.ko для ядра 5.10 или 5.15 не существует ни в
-   одном публичном репозитории. Это фундаментальный блокиратор для нативного
-   подхода с BCM4389. Автономный `wonder_mosey_wild.ko` — единственный
-   реальный обходной путь.
-
-5. **Play Integrity**: Не подделывайте `Build.DEVICE` или `Build.MODEL` в
-   `blazer` (Pixel 10). TrickyStore + PlayIntegrityFork должны оставаться
-   нетронутыми.
-
-6. **Не-Pixel устройства**: Теоретически применимо к любому Android-телефону с
-   KSU/Magisk. Бинарник mosey_server и SELinux-политика являются Pixel-нативными;
-   поведение на устройствах других производителей не тестировалось и может
-   потребовать дополнительной адаптации vendor-политики.
+A change takes effect from the next share session at the latest, without a reboot.
+
+### When something is wrong
+
+| If | Create | What changes |
+|---|---|---|
+| Receiving from an Apple device fails or stalls, or sending right after receiving is slow | `no_rx_ampdu` | No aggregated receiving (A-MPDU): frames arrive one by one, as before 0.10, so expect lower receive speed |
+| Wi-Fi misbehaves after sharing | `no_fast_rejoin` | The last network is not joined directly; the phone only scans and waits for Android, about 2 seconds slower |
+
+If the phone goes down during a share session, the module sets three files itself at the next boot:
+`slow_mode` (the slow sending method; also removed by a kernel update), `no_rx_ampdu`, and `off` in
+`amsdu`. Delete them to try the fast way again; installing the module again also removes them.
+
+### For testing
+
+Leave these alone unless you are measuring something.
+
+| File | Default without it | With it |
+|---|---|---|
+| `amsdu` | Packets per bundle and data rate chosen automatically | `off` for no bundling, or a fixed number of packets per bundle (`2`-`7`). Either one also ends the automatic rate |
+| `tx_rate` | The rate chosen automatically, or by MoseyApp | A rate such as `VHT 7 2` (MCS 7, 2 streams; an MCS below 5 counts as 5). While the rate is automatic the MCS number is ignored: also set `amsdu` |
+| `settle_ms` | A wait of 2000 ms before the radio starts, after leaving Wi-Fi | Another wait, `0`-`5000`. Do not go lower: up to 0.7 s after leaving, most received frames were broken; from 1.5 s on they were clean |
+| `no_video_tag` | Received videos get their location tag in place; MoseyApp's rewrite is off | The module stops doing both. The rewrite stays off until Google Play services writes the app's flags again, so until then new videos get no location tag Android reads. After that, large videos can fail at 100 % |
+| `rx_ring` | Receive buffer of at least 64 MiB | A smaller minimum, in MiB up to `64`; `0` keeps the app's own 4 MiB, which lost frames |
+| `keep_memcg` | MoseyApp is moved out of its memory cgroup in a session | It stays; receiving can then pause for a second at a time when memory is short |
+| `irq_cpu` | The Wi-Fi interrupt is not moved | Moved to that CPU core while sharing, e.g. `4`. No speed gain has been shown |
+| `no_monwatch` | The monitor-mode watchdog runs | Paused, for using monitor mode by hand |
+
+**Sent frames in the receive buffer.** While sending, the phone also receives a copy of what it sends. It
+is useless and only costs work, so some of it is dropped:
+
+| File | Copies dropped |
+|---|---|
+| none (default) | The large ones, which are the file data |
+| `tx_filter` | All of them. Receiving lost more frames this way in two runs |
+| `no_tx_filter` | None; the daemon logs an error for each large one. Wins over `tx_filter` |
+
+### Module folder switches
+
+In `/data/adb/modules/mosey-s10e/`, read at boot and removed when the module is installed again:
+
+| File | Effect |
+|---|---|
+| `no_hide_rom_app` | Keeps a ROM's own MoseyApp visible. The module creates it itself after a boot that did not finish with the app hidden |
+| `no_watchdog` | Turns off the 10 minute boot watchdog |
+| `no_bootloop_guard` | Turns off all boot protection: the module is never disabled for failed boots, there is no watchdog, and a ROM's app stays hidden even after a boot that did not finish. A phone that cannot boot then needs safe mode |
+| `no_sep_spoof` | Leaves the One UI version value alone |
+| `sep_value` | The value to report instead of `180500` |
+| `no_nexmon` | Keeps the stock Wi-Fi firmware (no AirDrop) |
+| `no_overlay` | Mounts nothing but the firmware (no AirDrop) |
+
+### Safety nets
+
+- Google Play services is stopped only to write the module's flag: once for each of its experiment
+  states, and at most three times per boot.
+- Two boots in a row that go down before they complete, or within 2 minutes after: at the next one the
+  module disables itself, and saves `Download/mosey-report.tar.gz` after the first unlock.
+- A boot not complete after 10 minutes: the module disables itself, saves `bootloop-report.tar.gz` in
+  `/data/adb/mosey-extended/` and reboots.
+- Monitor mode left on with nobody capturing, which would break normal Wi-Fi: turned off.
+- A crash during a transfer: slow sending method, with bundling and aggregated receiving off (see above).
+- A ROM's own MoseyApp is hidden while the module is active (nothing deleted), so that the bundled one
+  gets its permissions. Not confirmed on such a device.
+
+## 9. Logs and troubleshooting
+
+If it does not work, open a [GitHub issue](https://github.com/wnsdn517/mosey-extended/issues) with your model, ROM, kernel and what happened.
+
+For the bug report, tap the module's **Action** button, best while a share sheet is open: it saves
+`Download/mosey-report.tar.gz`. An installation that stops saves the same file by itself and says where.
+
+> [!IMPORTANT]
+> **Attach the whole archive to the issue.** It holds `report.txt`, the module's logs and your phone's
+> Wi-Fi firmware files. Issues are public: the usual identifiers in the text files are masked, but not
+> necessarily everything (file names of received videos stay, for example), so look through them if that
+> matters to you.
+
+Logs on the phone, in `/data/adb/mosey-extended/`: `moseynex.log` (each session), `service.log`,
+`mp4loc.log`, `videoflag.log`.
+
+| In `moseynex.log` | Meaning |
+|---|---|
+| `associated=1` | The phone did not leave Wi-Fi |
+| `monitor=0x80000000` | Monitor mode is not on |
+| `received=0` | Nothing arrived from the radio or driver |
+| `awdl_devices=0` | No Apple device was heard |
+| `awdl_devices=1` or more, still not listed | The radio works; the problem is further up |
+
+| Problem | Try |
+|---|---|
+| Apple device not listed | AirDrop set to everyone, screen on, new share sheet |
+| Fails right after "connecting" | New share sheet, another copy of the file |
+| Receive popup stops partway on a large file | Samsung's popup can lag; wait for the sender, then check `Download/Quick Share` |
+| Wi-Fi does not come back | Close Quick Share completely, then toggle Wi-Fi |
+| Phone does not boot | Safe mode, then remove the module |
+| Installation stops with `Abort` | The message names the check that failed. Open an issue with the report it saved |
+| Anything else, or the above does not help | Open a [GitHub issue](https://github.com/wnsdn517/mosey-extended/issues) as described above |
+
+## 10. Key files
+
+| Path | Role |
+|---|---|
+| `s10e-nexmon/moseynex.c` | The preloaded library |
+| `s10e-nexmon/nexmon/` | Firmware patches and `build_fw.sh` |
+| `s10e-nexmon/module/` | Installer, boot, service, flag, watchdog, status and report scripts |
+| `s10e-nexmon/patch_mosey_server.py` | Daemon patches |
+| `s10e-nexmon/tools/wlmon.c` | Firmware ioctl tool |
+| `s10e-nexmon/tools/mp4loc.c`, `videoflag.c` | Received-video handling |
+| `s10e-nexmon/tools/rejoin/` | Joins the last network again |
+| `system/`, `payload/` | Daemon, MoseyApp and related files taken from the original module |
+
+## 11. Build
+
+| Step | Where | Command |
+|---|---|---|
+| Firmware | Linux / WSL | `bash s10e-nexmon/nexmon/build_fw.sh` |
+| Module zip | PowerShell, with the Android NDK, SDK and a JDK | `pwsh s10e-nexmon/build.ps1` |
+
+The zip is written to `s10e-nexmon/out/mosey-s10e.zip`. `tools/wlmon` is included prebuilt. A newer
+MoseyApp placed in `s10e-nexmon/moseyapp/` (not in the repository) replaces the one from `system/`.
+
+To publish an update: raise `version` and `versionCode` in `module/module.prop`, release the zip, then
+point `update.json` and `CHANGELOG.md` at it.
+
+## 12. Known limitations
+
+- Tried on one S10e only.
+- Wi-Fi is disconnected for the length of a session.
+- The Apple device decides when it listens on the AirDrop channel.
+- Frames sent by the phone are not aggregated (A-MPDU), so speeds between two Apple devices are out of
+  reach. The branch `s10e-ampdu-send` holds an untested experiment.
+- Receiving aggregated frames right before sending in the same session may slow the sending.
+- Large receives are limited by the phone's storage speed.
+
+## Credits
+
+[lok1s/mosey-extended](https://github.com/thelok1s/mosey-extended) (the original project, GPL
+[license](LICENSE)) · [nexmon](https://github.com/seemoo-lab/nexmon) by the Secure Mobile Networking Lab

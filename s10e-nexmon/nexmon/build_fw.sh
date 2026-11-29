@@ -28,10 +28,18 @@ else
 fi
 # mosey: netdev data-path injection (dngl_sendwl hook + hnd_pktfetch), diag ioctl 0x614
 DP_PATCH=$HERE/datapath.patch
-if git apply --check -R "$DP_PATCH" 2>/dev/null; then
-    echo "datapath patch already applied"
+# mosey: the peer's Block Ack frames reach the firmware (ioctl 0x631), so it can send A-MPDUs to us.
+# It sits on top of the data path patch, which cannot be checked on its own once this one is in.
+BA_PATCH=$HERE/ampdu.patch
+if git apply --check -R "$BA_PATCH" 2>/dev/null; then
+    echo "datapath and ampdu patches already applied"
 else
-    git apply "$DP_PATCH"
+    if git apply --check -R "$DP_PATCH" 2>/dev/null; then
+        echo "datapath patch already applied"
+    else
+        git apply "$DP_PATCH"
+    fi
+    git apply "$BA_PATCH"
 fi
 
 source setup_env.sh

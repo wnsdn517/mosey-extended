@@ -59,7 +59,8 @@ fi
 if [ -f $LOGDIR/dp_busy ]; then
   uname -r > $SLOW; rm -f $LOGDIR/dp_busy
   echo off > $LOGDIR/amsdu    # frame bundling stays off until the module is installed again
-  log "WARNING: last boot ended while fast transfer was in use - slow mode pinned, A-MSDU off"
+  touch $LOGDIR/no_rx_ampdu   # and so do aggregated frames from the peer
+  log "WARNING: last boot ended while fast transfer was in use - slow mode pinned, A-MSDU and A-MPDU off"
 fi
 # MoseyApp: must stay enabled and out of app standby; never cleared or reinstalled here
 if pm path com.google.android.mosey >/dev/null 2>&1; then
@@ -84,6 +85,20 @@ sta_release() {
     log "wifi autojoin released" && cmd wifi start-scan >/dev/null 2>&1
 }
 rm -f $LOGDIR/sta_held    # a reboot already undid it
+
+# the location of received iPhone videos in the form Android reads, added without rewriting the file
+# (tools/mp4loc.c; idle until a file is finished in the folder; off with the file no_video_tag)
+if [ -x $MODDIR/tools/mp4loc ]; then
+  pkill -f "mp4loc -w" 2>/dev/null
+  $MODDIR/tools/mp4loc -w "/data/media/0/Download/Quick Share" >> $LOGDIR/mp4loc.log 2>&1 </dev/null &
+fi
+
+# MoseyApp's own way writes a received video again in full, which fails large transfers: switched off
+# (tools/videoflag.c; also left alone with the file no_video_tag)
+if [ -x $MODDIR/tools/videoflag ]; then
+  pkill -f "videoflag -w" 2>/dev/null
+  $MODDIR/tools/videoflag -w "sh $MODDIR/app_reload.sh" >> $LOGDIR/videoflag.log 2>&1 </dev/null &
+fi
 
 # mosey_server supervisor
 supervise() {
@@ -110,6 +125,9 @@ supervise() {
     # 5 GHz STA, and Wi-Fi scans stay suppressed, so undo both here.
     [ "$RADIO" = 1 ] && "$WL" set 0x613 0 >/dev/null 2>&1 && "$WL" set 116 0 >/dev/null 2>&1
     sta_release
+    [ "$RADIO" = 1 ] && cmd wifi start-scan >/dev/null 2>&1    # back on Wi-Fi sooner
+    irq=$(grep -m1 "dhdpcie:" /proc/interrupts | cut -d: -f1 | tr -d ' ')
+    [ -n "$irq" ] && echo "0-$(($(grep -c ^processor /proc/cpuinfo) - 1))" 2>/dev/null > /proc/irq/$irq/smp_affinity_list
     rm -f $LOGDIR/dp_busy     # only the daemon exited, the phone did not go down
     log "mosey_server exited rc=$rc after ${up}s"
     tail -n 20 $RUNLOG >> $LOGFILE 2>/dev/null
@@ -149,7 +167,7 @@ rm -f $LOGDIR/flag_ok
     sh $MODDIR/mosey_flag.sh "$SQ" $LOGFILE
     rc=$?
     case $rc in
-      0) touch $LOGDIR/flag_ok; [ -z "$flag_ok" ] && log "phenotype flag 45704091 active"; flag_ok=1; sleep 21600 ;;  # recheck every 6h
+      0) touch $LOGDIR/flag_ok; [ -z "$flag_ok" ] && log "phenotype flag 45704091 in place"; flag_ok=1; sleep 21600 ;;  # recheck every 6h
       1) rm -f $LOGDIR/flag_ok; log "phenotype flag applied, rechecking in 2 min"; flag_ok=""; sleep 120 ;;
       *) rm -f $LOGDIR/flag_ok; sleep 300 ;;
     esac

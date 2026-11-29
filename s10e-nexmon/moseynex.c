@@ -26,10 +26,20 @@
  *   /data/adb/mosey-extended/tx_rate  optional "VHT <mcs> <nss> [sgi]" override, re-read live
  *                      (the automatic controller, when active, chooses the MCS instead)
  *   /data/adb/mosey-extended/amsdu    "auto" (default), "off", or frames per A-MSDU (2-7)
+ *   /data/adb/mosey-extended/no_rx_ampdu  present: no Block Ack agreements (no A-MPDU receive)
+ *   /data/adb/mosey-extended/rx_ring  minimum capture ring in MiB (default 64, 0 = mosey's own)
+ *   /data/adb/mosey-extended/tx_filter    present: all sent frames are kept out of the capture ring,
+ *                                         not only the large ones
+ *   /data/adb/mosey-extended/no_tx_filter present: no sent frame is kept out of it
+ *   /data/adb/mosey-extended/irq_cpu  core for the Wi-Fi interrupt in a session (default: not moved)
+ *   /data/adb/mosey-extended/keep_memcg  present: MoseyApp stays in its memory cgroup in a session
+ *   /data/adb/mosey-extended/no_fast_rejoin  present: after a session only a scan, no direct join
+ *   /data/adb/mosey-extended/settle_ms  wait before arming the radio (default 2000)
  *   MOSEYNEX_LOG       log file                           (default /data/local/tmp/moseynex.log)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -50,6 +60,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/filter.h>
 #include <linux/genetlink.h>
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
@@ -63,6 +74,7 @@
 #define WLC_SET_VAR            263
 #define WLC_SET_SCANSUPPRESS   116
 #define WLC_GET_BSSID          23
+#define WLC_DISASSOC           52
 #define WLC_GET_MONITOR        107
 #define NEX_INJECT_FRAME       408
 #define NEX_SET_MONITOR_CHSPEC 0x613   /* bcm4375b1 nexmon: monitor on the wlc owning the chanspec */
@@ -128,6 +140,7 @@ static ssize_t (*real_write)(int, const void *, size_t);
 static ssize_t (*real_recvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 static unsigned int (*real_if_nametoindex)(const char *);
 static void *(*real_dlopen)(const char *, int);
+static int (*real_setsockopt)(int, int, int, const void *, socklen_t);
 
 /* configuration, fixed after init */
 static const char *g_if = "wlan0";
@@ -199,6 +212,7 @@ static void moseynex_init_once(void)
     real_recvfrom = dlsym(RTLD_NEXT, "recvfrom");
     real_if_nametoindex = dlsym(RTLD_NEXT, "if_nametoindex");
     real_dlopen = dlsym(RTLD_NEXT, "dlopen");
+    real_setsockopt = dlsym(RTLD_NEXT, "setsockopt");
 
     g_if = env_or("MOSEYNEX_IF", g_if);
     g_alias = env_or("MOSEYNEX_ALIAS", g_alias);
@@ -225,11 +239,14 @@ static inline void ensure_init(void)
     pthread_once(&g_init_once, moseynex_init_once);
 }
 
+static void start_ssid_watch(void);
+
 __attribute__((constructor)) static void moseynex_init(void)
 {
     ensure_init();
     logf_("moseynex loaded pid=%d if=%s alias=%s", getpid(), g_if, g_alias);
     suppress_scan(0);                    /* left on if the previous daemon died in a session */
+    start_ssid_watch();
 }
 
 static enum fd_kind fd_kind(int fd)
@@ -329,26 +346,48 @@ static bool g_sta_held;
 extern char **environ;
 
 /* "cmd wifi <verb> [arg]" without LD_PRELOAD: a child that loaded the shim would run its
- * constructor and lift the scan suppression. */
-static int cmd_wifi(const char *verb, const char *arg)
+ * constructor and lift the scan suppression. Its standard streams are /dev/null: the command hands
+ * them to system_server, which refuses the daemon's log file and fails the whole call. */
+static int spawn_quiet(char *const argv[], char *extra_env, _Atomic pid_t *running)
 {
-    char *argv[] = { "/system/bin/cmd", "wifi", (char *)verb, (char *)arg, NULL };
     size_t n = 0, k = 0;
     while (environ[n])
         n++;
-    char *envp[n + 1];
+    char *envp[n + 2];
     for (size_t i = 0; i < n; i++)
-        if (strncmp(environ[i], "LD_PRELOAD=", 11) != 0)
+        if (strncmp(environ[i], "LD_PRELOAD=", 11) != 0 &&
+            (!extra_env || strncmp(environ[i], "CLASSPATH=", 10) != 0))
             envp[k++] = environ[i];
+    if (extra_env)
+        envp[k++] = extra_env;
     envp[k] = NULL;
+    posix_spawn_file_actions_t io;
+    if (posix_spawn_file_actions_init(&io) != 0)
+        return -1;
+    for (int fd = 0; fd <= 2; fd++)
+        posix_spawn_file_actions_addopen(&io, fd, "/dev/null", O_RDWR, 0);
     pid_t pid;
     int st = -1;
-    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, envp) != 0)
+    int err = posix_spawn(&pid, argv[0], &io, NULL, argv, envp);
+    posix_spawn_file_actions_destroy(&io);
+    if (err != 0)
         return -1;
+    if (running)
+        *running = pid;                  /* so that it can be killed while it is waited for */
     while (waitpid(pid, &st, 0) < 0)
-        if (errno != EINTR)
-            return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (errno != EINTR) {
+            st = -1;
+            break;
+        }
+    if (running)
+        *running = 0;
+    return st != -1 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int cmd_wifi(const char *verb, const char *arg)
+{
+    char *argv[] = { "/system/bin/cmd", "wifi", (char *)verb, (char *)arg, NULL };
+    return spawn_quiet(argv, NULL, NULL);
 }
 
 static bool sta_associated(void)
@@ -374,7 +413,7 @@ static void sta_hold(void)
     pthread_mutex_unlock(&g_sta_lock);
 }
 
-static void sta_release(void)
+static void sta_release(bool scan)
 {
     pthread_mutex_lock(&g_sta_lock);
     if (g_sta_held) {
@@ -382,7 +421,8 @@ static void sta_release(void)
         if (rc == 0) {
             g_sta_held = false;
             unlink(STA_HELD_FILE);
-            cmd_wifi("start-scan", NULL);    /* rejoins in seconds instead of half a minute */
+            if (scan)
+                cmd_wifi("start-scan", NULL);   /* rejoins in seconds, not half a minute */
         }
         logf_("wifi autojoin released -> rc=%d", rc);
     }
@@ -393,12 +433,21 @@ static void sta_release(void)
  * nothing heard (radio or driver), frames without a signal strength (the daemon drops those),
  * or AWDL frames from other devices (the radio works; look higher up). */
 #define SNIFF_SECONDS 10
+#define SNIFF_ENOUGH  300
 static atomic_bool g_sniffing;
+static _Atomic uint32_t g_chanspec;      /* last chanspec the firmware accepted */
+static bool rearm_deaf(void);
+
+/* An arm right after a disarm sometimes leaves the radio hearing nothing at all for the whole
+ * session (S10e: rx_packets did not move for 2 min, the peer's resend went nowhere). A later arm
+ * worked again, so a session that has heard nothing is armed afresh. */
+#define DEAF_SECONDS 4
+#define DEAF_RETRIES 2
 
 static void *sniff_thread(void *arg)
 {
     (void)arg;
-    unsigned int in = 0, out = 0, radiotap = 0, signal = 0, awdl = 0, npeers = 0;
+    unsigned int in = 0, out = 0, radiotap = 0, signal = 0, awdl = 0, npeers = 0, retries = 0;
     unsigned char peers[16][6];
     int fd = real_socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
     struct sockaddr_ll sll = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL),
@@ -439,6 +488,14 @@ static void *sniff_thread(void *arg)
             }
         }
         clock_gettime(CLOCK_MONOTONIC, &now);
+        if (in == 0 && retries < DEAF_RETRIES && now.tv_sec - t0.tv_sec >= DEAF_SECONDS &&
+            rearm_deaf()) {
+            retries++;
+            clock_gettime(CLOCK_MONOTONIC, &t0);     /* listen again from here */
+            now = t0;
+        }
+        if (in >= SNIFF_ENOUGH && awdl > 0)      /* it works: stop copying every frame */
+            break;
     } while (g_armed && now.tv_sec - t0.tv_sec < SNIFF_SECONDS);
     logf_("sniff: received=%u sent=%u radiotap=%u with_signal=%u awdl_from_others=%u awdl_devices=%u",
           in, out, radiotap, signal, awdl, npeers);
@@ -460,6 +517,172 @@ static void start_sniff(void)
         g_sniffing = false;
 }
 
+static void start_ba_responder(void);
+static int write_chanspec(uint32_t cs);
+static void restore_fw_mac(void);
+
+/* ---- Wi-Fi interrupt --------------------------------------------------------
+ * All interrupts of the Wi-Fi chip are taken by CPU0, a little core (S10e), and the received
+ * frames are processed where the interrupt lands. With a core number in IRQ_CPU_FILE they are
+ * moved there for a session. Off by default: no speed gain has been measured, and a faster core
+ * costs power. */
+#define IRQ_CPU_FILE    "/data/adb/mosey-extended/irq_cpu"
+#define IRQ_CPU_DEFAULT "off"
+#define IRQ_NAME        "dhdpcie:"
+
+static int g_irq = -1;                   /* moved interrupt; guarded by g_radio_lock */
+static char g_irq_old[32];
+
+static bool read_line(const char *path, char *out, size_t n)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    ssize_t r = read(fd, out, n - 1);
+    real_close(fd);
+    if (r <= 0)
+        return false;
+    out[r] = 0;
+    out[strcspn(out, "\n")] = 0;
+    return true;
+}
+
+static bool write_line(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    ssize_t r = real_write(fd, text, strlen(text));
+    int err = errno;
+    real_close(fd);
+    errno = err;
+    return r == (ssize_t)strlen(text);
+}
+
+static int find_irq(void)
+{
+    FILE *f = fopen("/proc/interrupts", "re");
+    char line[512];
+    int irq = -1;
+    while (f && irq < 0 && fgets(line, sizeof(line), f))
+        if (strstr(line, IRQ_NAME))
+            irq = atoi(line);
+    if (f)
+        fclose(f);
+    return irq;
+}
+
+/* Caller holds g_radio_lock. */
+static void irq_move(void)
+{
+    char cpu[32] = IRQ_CPU_DEFAULT, path[64];
+    read_line(IRQ_CPU_FILE, cpu, sizeof(cpu));
+    if (g_irq >= 0 || cpu[0] < '0' || cpu[0] > '9')
+        return;
+    int irq = find_irq();
+    if (irq < 0)
+        return;
+    snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity_list", irq);
+    if (!read_line(path, g_irq_old, sizeof(g_irq_old)))
+        return;
+    if (strcmp(g_irq_old, cpu) == 0)     /* left over from a daemon that died in a session */
+        snprintf(g_irq_old, sizeof(g_irq_old), "0-%ld", sysconf(_SC_NPROCESSORS_CONF) - 1);
+    if (write_line(path, cpu)) {
+        g_irq = irq;
+        logf_("wifi irq %d: cpu %s (was %s)", irq, cpu, g_irq_old);
+    } else {
+        logf_("wifi irq %d: cannot move to cpu %s (errno=%d)", irq, cpu, errno);
+    }
+}
+
+/* Caller holds g_radio_lock. */
+static void irq_restore(void)
+{
+    char path[64];
+    if (g_irq < 0)
+        return;
+    snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity_list", g_irq);
+    if (!write_line(path, g_irq_old))
+        logf_("wifi irq %d: cannot restore cpu %s (errno=%d)", g_irq, g_irq_old, errno);
+    g_irq = -1;
+}
+
+/* ---- the app's memory cgroup ------------------------------------------------
+ * The kernel (4.14, cgroup2 memory controller) treats every socket of a memory cgroup as "under
+ * pressure" for one second whenever reclaim goes badly for it, and then offers a TCP peer a window
+ * of four segments. On a phone short of memory that happens again and again while a large file
+ * arrives (S10e: under 1.5 MB/s for 1.9 s of 10.6 s; 0.2 s of 9.2 s with the app moved, one run
+ * each). Sockets created in the root group are exempt, so MoseyApp stays there for the session and
+ * goes back to its own group afterwards. With the file KEEP_MEMCG it is left alone. */
+#define KEEP_MEMCG      "/data/adb/mosey-extended/keep_memcg"
+#define CG_ROOT         "/sys/fs/cgroup"
+#define APP_NAME        "com.google.android.mosey"
+
+static int g_cg_pid;                     /* moved process; guarded by g_radio_lock */
+static char g_cg_old[160];
+
+static int find_app(void)
+{
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int found = 0;
+    while (d && !found && (e = readdir(d))) {
+        char path[64], name[64];
+        int pid = atoi(e->d_name);
+        if (pid <= 0)
+            continue;
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+        if (read_line(path, name, sizeof(name)) && strcmp(name, APP_NAME) == 0)
+            found = pid;
+    }
+    if (d)
+        closedir(d);
+    return found;
+}
+
+/* Caller holds g_radio_lock. */
+static void memcg_move(void)
+{
+    char path[64], line[200], old[sizeof(g_cg_old)] = "", num[16];
+    if (g_cg_pid || access(KEEP_MEMCG, F_OK) == 0)
+        return;
+    int pid = find_app();
+    if (!pid)
+        return;
+    snprintf(path, sizeof(path), "/proc/%d/cgroup", pid);
+    FILE *f = fopen(path, "re");
+    while (f && fgets(line, sizeof(line), f))
+        if (strncmp(line, "0::", 3) == 0) {
+            line[strcspn(line, "\n")] = 0;
+            snprintf(old, sizeof(old), "%s", line + 3);
+        }
+    if (f)
+        fclose(f);
+    if (!old[0] || strcmp(old, "/") == 0)    /* no cgroup2, or in the root group already */
+        return;
+    snprintf(num, sizeof(num), "%d", pid);
+    if (write_line(CG_ROOT "/cgroup.procs", num)) {
+        g_cg_pid = pid;
+        memcpy(g_cg_old, old, sizeof(g_cg_old));
+        logf_("app %d: root memory cgroup for this session (was %s)", pid, old);
+    } else {
+        logf_("app %d: cannot leave its memory cgroup (errno=%d)", pid, errno);
+    }
+}
+
+/* Caller holds g_radio_lock. */
+static void memcg_restore(void)
+{
+    char path[sizeof(g_cg_old) + 40], num[16];
+    if (!g_cg_pid)
+        return;
+    snprintf(path, sizeof(path), CG_ROOT "%s/cgroup.procs", g_cg_old);
+    snprintf(num, sizeof(num), "%d", g_cg_pid);
+    if (!write_line(path, num) && errno != ESRCH)
+        logf_("app %d: cannot return to %s (errno=%d)", g_cg_pid, g_cg_old, errno);
+    g_cg_pid = 0;
+}
+
 static void arm_monitor(void)
 {
     /* bcm4375 is RSDB: nexmon's 0x613 binds monitor mode to the core owning the chanspec. It also
@@ -471,15 +694,47 @@ static void arm_monitor(void)
     int err = errno;
     if (ret >= 0) {
         g_armed = true;
+        irq_move();
+        memcg_move();
         dp_enable();
         log_radio_state("armed");
         start_sniff();
+        start_ba_responder();
     } else if (!g_armed) {
         suppress_scan(0);
     }
     pthread_mutex_unlock(&g_radio_lock);
     if (ret < 0)
         logf_("arm monitor %d failed (errno=%d)", g_monitor, err);
+}
+
+/* Monitor off, the settle delay, channel and monitor on again. The data path and the firmware MAC
+ * stay as they are. False when no session is armed any more. */
+static bool rearm_deaf(void)
+{
+    pthread_mutex_lock(&g_radio_lock);
+    bool active = g_armed && capture_open();
+    if (active) {
+        uint32_t off = 0, mon = (uint32_t)g_monitor;
+        int r0 = nex_ioctl(NEX_SET_MONITOR_CHSPEC, &off, sizeof(off), true);
+        usleep((useconds_t)(g_settle_ms > 0 ? g_settle_ms : 1) * 1000);
+        int r1 = write_chanspec(g_chanspec);
+        suppress_scan(1);
+        int r2 = nex_ioctl(NEX_SET_MONITOR_CHSPEC, &mon, sizeof(mon), true);
+        if (r2 < 0) {                    /* off now: let the next ART_SET_CHAN arm it */
+            g_armed = false;
+            suppress_scan(0);
+            dp_disable();
+            restore_fw_mac();
+            irq_restore();
+            memcg_restore();
+        }
+        logf_("deaf radio: nothing received, armed again (off=%d chanspec=%d on=%d)", r0, r1, r2);
+        log_radio_state("rearmed");
+        active = r2 >= 0;
+    }
+    pthread_mutex_unlock(&g_radio_lock);
+    return active;
 }
 
 /* The firmware only ACKs unicast frames addressed to its own MAC. mosey uses a separate AWDL
@@ -528,9 +783,136 @@ static void restore_fw_mac(void)
     logf_("firmware mac restored ret=%d", ret);
 }
 
+/* MoseyApp lets Android join Wi-Fi again just before the radio is released, so the scan Android
+ * starts at that moment fails (scans are still suppressed) and the next one comes seconds later
+ * (S10e: back on Wi-Fi after about 6 s). Ask for a scan once the radio is free, and once more if
+ * that did not do it. Nothing is done while a new session is armed or the station is associated. */
+static bool off_wifi_and_idle(void)
+{
+    pthread_mutex_lock(&g_radio_lock);
+    bool idle = !g_armed && !capture_open() && !sta_associated();
+    pthread_mutex_unlock(&g_radio_lock);
+    return idle;
+}
+
+/* The name of the network the station is on, looked up now and then while no session runs: when a
+ * session starts the app has left it already. Forgotten after two looks without a network. */
+#define SSID_POLL_S     10
+#define WLC_GET_SSID    25
+static pthread_mutex_t g_ssid_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_ssid[33];                  /* guarded by g_ssid_lock */
+
+static void *ssid_thread(void *arg)
+{
+    (void)arg;
+    for (int away = 0;; sleep(SSID_POLL_S)) {
+        pthread_mutex_lock(&g_radio_lock);
+        bool armed = g_armed;
+        pthread_mutex_unlock(&g_radio_lock);
+        if (armed)
+            continue;
+        struct { uint32_t len; char name[32]; } q = { 0, { 0 } };
+        bool on = sta_associated() && nex_ioctl(WLC_GET_SSID, &q, sizeof(q), false) >= 0 &&
+                  q.len > 0 && q.len <= sizeof(q.name);
+        away = on ? 0 : away + 1;
+        pthread_mutex_lock(&g_ssid_lock);
+        if (on) {
+            memcpy(g_ssid, q.name, q.len);
+            g_ssid[q.len] = 0;
+        } else if (away >= 2) {
+            g_ssid[0] = 0;
+        }
+        pthread_mutex_unlock(&g_ssid_lock);
+    }
+    return NULL;
+}
+
+static void start_ssid_watch(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, ssid_thread, NULL) == 0)
+        pthread_detach(t);
+}
+
+/* Joining the network again without waiting for a scan (tools/rejoin/Rejoin.java; S10e: back after
+ * 2.4-2.6 s against 4.6 s, 3 offline runs each). Off with the file NO_FAST_REJOIN. */
+#define NO_FAST_REJOIN  "/data/adb/mosey-extended/no_fast_rejoin"
+#define REJOIN_DEX      "/data/adb/modules/mosey-s10e/moseynex/rejoin.dex"
+
+static _Atomic pid_t g_join_pid;         /* the helper while it runs */
+
+/* A session starts: a join that is still on its way would put the station back on its network in
+ * the middle of it (S10e: the helper took 10 s once, and the next session received nothing). */
+static void cancel_rejoin(void)
+{
+    pid_t pid = g_join_pid;
+    if (pid > 0 && kill(pid, SIGKILL) == 0)
+        logf_("wifi: dropped the join that was still running");
+}
+
+static void fast_rejoin(void)
+{
+    char ssid[sizeof(g_ssid)], cp[] = "CLASSPATH=" REJOIN_DEX;
+    pthread_mutex_lock(&g_ssid_lock);
+    memcpy(ssid, g_ssid, sizeof(ssid));
+    pthread_mutex_unlock(&g_ssid_lock);
+    if (!ssid[0] || access(NO_FAST_REJOIN, F_OK) == 0 || access(REJOIN_DEX, R_OK) != 0 ||
+        !off_wifi_and_idle())
+        return;
+    char *argv[] = { "/system/bin/app_process", "/system/bin", "Rejoin", ssid, NULL };
+    int rc = spawn_quiet(argv, cp, &g_join_pid);
+    logf_("wifi: asked to join the last network again -> rc=%d", rc);
+}
+
+static void *join_thread(void *arg)
+{
+    (void)arg;
+    fast_rejoin();
+    return NULL;
+}
+
+/* The app often starts its next session 2-3 s after the last one ended, and a scan or a join
+ * running then leaves the radio deaf for it (S10e: lost about 5 s each time until armed again). */
+#define REJOIN_DELAY_US 3000000
+static atomic_uint g_session_seq;        /* sessions started */
+
+static void *rejoin_thread(void *arg)
+{
+    (void)arg;
+    static const useconds_t wait_us[] = { 0, 2500000 };
+    unsigned int seq = g_session_seq;
+    usleep(REJOIN_DELAY_US);
+    if (seq != g_session_seq || !off_wifi_and_idle())
+        return NULL;
+    /* beside the scans, not before them: the helper has taken 1 to 15 s in real sessions */
+    pthread_t join;
+    if (pthread_create(&join, NULL, join_thread, NULL) == 0)
+        pthread_detach(join);
+    for (unsigned int i = 0; i < sizeof(wait_us) / sizeof(wait_us[0]); i++) {
+        usleep(wait_us[i]);
+        if (!off_wifi_and_idle())
+            break;
+        logf_("wifi not back yet, scan -> rc=%d", cmd_wifi("start-scan", NULL));
+    }
+    return NULL;
+}
+
+static void new_session(void)
+{
+    g_session_seq++;
+}
+
+static void start_rejoin(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, rejoin_thread, NULL) == 0)
+        pthread_detach(t);
+}
+
 /* Turns the monitor off if it is still armed and no capture socket is open. */
 static void disarm_if_idle(void)
 {
+    bool released = false;
     pthread_mutex_lock(&g_radio_lock);
     if (g_armed && !capture_open()) {
         log_radio_state("before disarm");
@@ -538,14 +920,19 @@ static void disarm_if_idle(void)
         int ret = nex_ioctl(NEX_SET_MONITOR_CHSPEC, &off, sizeof(off), true);
         if (ret >= 0)
             g_armed = false;
+        released = ret >= 0;
         logf_("no capture socket left, disarm monitor -> ret=%d", ret);
         suppress_scan(0);
         dp_disable();
         restore_fw_mac();
+        irq_restore();
+        memcg_restore();
     }
     pthread_mutex_unlock(&g_radio_lock);
     if (!capture_open())
-        sta_release();                   /* after the disarm: the station can rejoin now */
+        sta_release(!released);          /* after the disarm: the station can rejoin now */
+    if (released)
+        start_rejoin();
 }
 
 /* Single timer thread. Sleeps until g_timer_due, then runs disarm_if_idle(). A newer schedule
@@ -620,16 +1007,41 @@ static int write_chanspec(uint32_t cs)
     return nex_ioctl(WLC_SET_VAR, buf, sizeof(buf), true);
 }
 
+/* The wait before arming: the file SETTLE_FILE (milliseconds, 0-5000), else the default. */
+#define SETTLE_FILE     "/data/adb/mosey-extended/settle_ms"
+
+static int settle_ms(void)
+{
+    char t[16];
+    if (read_line(SETTLE_FILE, t, sizeof(t)) && t[0] >= '0' && t[0] <= '9' && atoi(t) <= 5000)
+        return atoi(t);
+    return g_settle_ms;
+}
+
+static void cancel_rejoin(void);
+static void new_session(void);
+
 /* Tunes the radio and arms monitor mode. */
 static int set_channel(int ch, bool is5g, int bw)
 {
     /* Arming while the firmware is still tearing the link down leaves it delivering mostly
      * garbage frames (S10e: 0.15-0.7 s after the disconnect was bad, 1.5 s and more was clean).
      * Delay before each arm while monitor is off. */
-    if (g_monitor && !g_armed)
+    if (g_monitor && !g_armed) {
+        new_session();
+        cancel_rejoin();
         sta_hold();
-    if (g_monitor && !g_armed && g_settle_ms > 0)
-        usleep((useconds_t)g_settle_ms * 1000);
+    }
+    int settle = settle_ms();
+    if (g_monitor && !g_armed && settle > 0)
+        usleep((useconds_t)settle * 1000);
+    if (g_monitor && !g_armed && sta_associated()) {     /* a join got through all the same */
+        sta_hold();
+        uint32_t none = 0;
+        int left = nex_ioctl(WLC_DISASSOC, &none, sizeof(none), true);
+        logf_("wifi: still on a network, disconnected -> ret=%d", left);
+        usleep((useconds_t)(settle > 0 ? settle : 1500) * 1000);
+    }
 
     uint32_t cs = make_chanspec(ch, is5g, bw);
     int ret = write_chanspec(cs);
@@ -639,6 +1051,8 @@ static int set_channel(int ch, bool is5g, int bw)
         cs = make_chanspec(ch, is5g, 20);
         ret = write_chanspec(cs);
     }
+    if (ret == 0)
+        g_chanspec = cs;
     logf_("set chanspec ch=%d %s bw=%d -> 0x%04x ret=%d", ch, is5g ? "5g" : "2g", bw, cs, ret);
 
     if (ret == 0)
@@ -648,7 +1062,7 @@ static int set_channel(int ch, bool is5g, int bw)
         arm_monitor();
         schedule_disarm(START_DISARM_MS);
     } else if (ret != 0 && !g_armed) {
-        sta_release();
+        sta_release(true);
     }
     return ret;
 }
@@ -890,6 +1304,145 @@ int socket(int domain, int type, int protocol)
     return fd;
 }
 
+/* The capture socket also receives every frame the daemon sends (PACKET_OUTGOING), which it only
+ * throws away again: for each half of a sent A-MSDU after logging a parse error with a hex dump
+ * (S10e: thousands of lines in a transfer). The large ones, which are the data of a transfer we
+ * send, are dropped in the kernel. The small ones stay: dropping those too (file TX_FILTER) gave
+ * more ring drops while receiving (2 runs each). libpcap replaces the socket filter, so the check
+ * is put back in front of every filter it attaches. */
+#define TX_FILTER      "/data/adb/mosey-extended/tx_filter"
+#define NO_TX_FILTER   "/data/adb/mosey-extended/no_tx_filter"
+#define TX_LARGE       1000
+#define OUT_PREFIX     5
+
+static void drop_outgoing(int fd)
+{
+    int err = errno;
+    if (access(NO_TX_FILTER, F_OK) == 0) {
+        errno = err;
+        return;
+    }
+    uint32_t over = access(TX_FILTER, F_OK) == 0 ? 0 : TX_LARGE;
+    const struct sock_filter prefix[OUT_PREFIX] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0),
+        BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, over, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    socklen_t have = 0;                  /* length 0: returns the installed filter's length */
+    if (getsockopt(fd, SOL_SOCKET, SO_GET_FILTER, NULL, &have) != 0)
+        have = 0;
+    if (have > BPF_MAXINSNS - OUT_PREFIX) {
+        logf_("capture fd %d: filter too long (%u), outgoing packets not dropped", fd, have);
+        errno = err;
+        return;
+    }
+    struct sock_filter *code = calloc(OUT_PREFIX + (have ? have : 1), sizeof(*code));
+    if (!code) {
+        errno = err;
+        return;
+    }
+    unsigned int n = have;
+    if (have) {
+        socklen_t cap = have;
+        if (getsockopt(fd, SOL_SOCKET, SO_GET_FILTER, code + OUT_PREFIX, &cap) != 0)
+            n = 0;
+    }
+    if (n >= OUT_PREFIX && memcmp(code + OUT_PREFIX, prefix, sizeof(prefix)) == 0) {
+        free(code);                      /* already in place */
+        errno = err;
+        return;
+    }
+    if (!n) {
+        code[OUT_PREFIX] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0xffffffffu);
+        n = 1;
+    }
+    memcpy(code, prefix, sizeof(prefix));
+    struct sock_fprog prog = { .len = (unsigned short)(OUT_PREFIX + n), .filter = code };
+    int ret = real_setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog));
+    logf_("capture fd %d: drop sent frames over %u bytes before %u filter insns ret=%d errno=%d",
+          fd, over, have, ret, ret ? errno : 0);
+    free(code);
+    errno = err;
+}
+
+/* ---- the daemon's capture ring ----------------------------------------------
+ * mosey reads frames through a PACKET_RX_RING set up by libpcap. Aggregated frames arrive in
+ * bursts; whatever the ring cannot take is lost before TCP sees it. The ring and its drops are
+ * logged. The ring is made at least RX_RING_DEFAULT MiB (S10e: mosey's own 4 MiB lost over 1 % of
+ * the frames and was slower with aggregation than without; none lost at 64 MiB). The file
+ * RX_RING_MB holds another minimum in MiB, 0 for mosey's own size. */
+#define RX_RING_MB      "/data/adb/mosey-extended/rx_ring"
+#define RX_RING_DEFAULT 64
+
+static unsigned int ring_min_mb(void)
+{
+    char t[16] = { 0 };
+    int fd = open(RX_RING_MB, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return RX_RING_DEFAULT;
+    ssize_t r = read(fd, t, sizeof(t) - 1);
+    real_close(fd);
+    int mb = r > 0 ? atoi(t) : RX_RING_DEFAULT;
+    return mb >= 0 && mb <= 64 ? (unsigned int)mb : RX_RING_DEFAULT;
+}
+
+/* struct tpacket_req / tpacket_req3 as words: block size, blocks, frame size, frames, timeout...
+ * libpcap maps and walks the ring from the same structure after this call, so a size changed in
+ * place is the size it uses. */
+static int set_rx_ring(int fd, const void *val, socklen_t len)
+{
+    unsigned int *q = (unsigned int *)val;
+    unsigned int block = q[0], blocks = q[1], frame = q[2], frames = q[3];
+    unsigned int want = ring_min_mb();
+    bool grown = false;
+    if (want && block && frame && frame <= block &&
+        (unsigned long long)block * blocks < (unsigned long long)want << 20) {
+        q[1] = (unsigned int)(((unsigned long long)want << 20) / block);
+        q[3] = q[1] * (block / frame);
+        grown = q[1] > blocks;
+    }
+    int ret = real_setsockopt(fd, SOL_PACKET, PACKET_RX_RING, val, len);
+    if (ret != 0 && grown) {
+        logf_("capture ring: %u blocks refused (errno=%d), using mosey's size", q[1], errno);
+        q[1] = blocks;
+        q[3] = frames;
+        ret = real_setsockopt(fd, SOL_PACKET, PACKET_RX_RING, val, len);
+    }
+    int err = errno;
+    if (q[1])
+        logf_("capture ring fd %d: block=%u blocks=%u (mosey asked %u) frame=%u timeout=%u ret=%d",
+              fd, block, q[1], blocks, frame, len >= 20 ? q[4] : 0, ret);
+    errno = err;
+    return ret;
+}
+
+/* Packets and drops of one capture socket since the last call (reading resets them). */
+static void log_ring_drops(int fd)
+{
+    unsigned int st[3] = { 0 };      /* packets, drops, (TPACKET_V3) times the ring froze */
+    socklen_t sl = sizeof(st);
+    int err = errno;
+    if (getsockopt(fd, SOL_PACKET, PACKET_STATISTICS, st, &sl) == 0 && st[0])
+        logf_("capture ring fd %d: packets=%u drops=%u freezes=%u", fd, st[0], st[1],
+              sl >= sizeof(st) ? st[2] : 0);
+    errno = err;
+}
+
+int setsockopt(int fd, int level, int name, const void *val, socklen_t len)
+{
+    ensure_init();
+    if (level == SOL_PACKET && name == PACKET_RX_RING && val && len >= 16 &&
+        (fd_kind(fd) == FD_PACKET || fd_kind(fd) == FD_CAPTURE))
+        return set_rx_ring(fd, val, len);
+    int ret = real_setsockopt(fd, level, name, val, len);
+    if (ret == 0 && level == SOL_SOCKET && fd_kind(fd) == FD_CAPTURE &&
+        (name == SO_ATTACH_FILTER || name == SO_DETACH_FILTER))
+        drop_outgoing(fd);
+    return ret;
+}
+
 int bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     ensure_init();
@@ -903,6 +1456,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len)
             int ret = real_bind(fd, addr, len);
             if (ret == 0) {
                 set_fd_kind(fd, FD_CAPTURE);
+                drop_outgoing(fd);
                 if (g_want_monitor && !g_armed)
                     arm_monitor();
             }
@@ -916,6 +1470,8 @@ int close(int fd)
 {
     ensure_init();
     bool capture = fd_kind(fd) == FD_CAPTURE;
+    if (capture)
+        log_ring_drops(fd);
     set_fd_kind(fd, FD_OTHER);
     int ret = real_close(fd);
     if (capture) {
@@ -937,6 +1493,8 @@ int close(int fd)
  *              ~1.8 KB, so frames cannot be batched. Used when the data path is unavailable and
  *              for any frame the data path refuses. */
 #define STAT_EVERY 500
+#define STAT_LOG_EVERY 20
+#define STAT_SLOW_NS  2000000LL
 #define DP_BUSY       "/data/adb/mosey-extended/dp_busy"
 #define NEX_LINK_STAT 0x61b             /* the firmware reports a link by itself */
 #define NEX_LINK_MAGIC 0x4c494e4bu
@@ -1397,8 +1955,12 @@ static void tx_stats(size_t bytes, long long t0, long long t1, bool ok)
     if (!ok)
         s_fail++;
     if (s_frames == STAT_EVERY) {
+        static unsigned int windows;
+        bool report = windows++ % STAT_LOG_EVERY == 0 || s_fail ||
+                      s_call_ns / STAT_EVERY > STAT_SLOW_NS;
         double secs = (t1 - s_win_ns) / 1e9;
-        logf_("inject %d frames in %.2fs: %.1f fps, %.1f KB/s, avg len=%lu, call avg=%lluus, "
+        if (report)
+            logf_("inject %d frames in %.2fs: %.1f fps, %.1f KB/s, avg len=%lu, call avg=%lluus, "
               "datapath=%lu, fail=%lu, pauses=%u (%lld ms, max %lld ms)",
               STAT_EVERY, secs, STAT_EVERY / secs, s_bytes / secs / 1024.0, s_bytes / STAT_EVERY,
               (unsigned long long)(s_call_ns / STAT_EVERY / 1000), s_dp, s_fail, s_gaps,
@@ -1458,6 +2020,139 @@ static ssize_t inject(const void *buf, size_t len)
     bool ok = nex_ioctl(NEX_INJECT_FRAME, f, f->len, true) >= 0;
     tx_stats(len, t0, now_ns(), ok);
     return ok ? (ssize_t)len : -1;
+}
+
+/* ---- Block Ack through the firmware -----------------------------------------
+ * An Apple device asks for a Block Ack agreement before it aggregates frames (A-MPDU) to us. The
+ * patched firmware's monitor mode drops received frames before its own A-MPDU code sees them, so
+ * the peer's Block Ack requests and responses are handed to it from here; the firmware answers and
+ * sets the radio up itself. Needs a firmware that reports support. The file RX_BA_OFF turns it
+ * off; service.sh creates it after a crash during a transfer. */
+#define RX_BA_OFF       "/data/adb/mosey-extended/no_rx_ampdu"
+#define NEX_BA          0x631
+#define NEX_BA_MAGIC    0x42415258u
+
+static atomic_bool g_ba_running;
+
+static uint64_t tun_bytes(const char *counter)
+{
+    char path[64], t[32];
+    snprintf(path, sizeof(path), "/sys/class/net/mosey0/statistics/%s", counter);
+    return read_line(path, t, sizeof(t)) ? strtoull(t, NULL, 10) : 0;
+}
+
+/* True while the transfer runs towards us: since the last look, data came in over the tunnel and
+ * little went out. The station entry that receiving needs in the firmware stalls our own sending
+ * (S10e: 50 KB/s and an ADDBA request answered never), and when we send the peer asks for Block
+ * Acks too, for its acknowledgements. It asks again every second, so a later request is taken. */
+static bool receiving(void)
+{
+    static struct timespec then;
+    static uint64_t rx_then, tx_then;
+    static bool answer;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long ms = (long)(now.tv_sec - then.tv_sec) * 1000 + (now.tv_nsec - then.tv_nsec) / 1000000;
+    if (then.tv_sec && ms < 500)
+        return answer;
+    uint64_t rx = tun_bytes("rx_bytes"), tx = tun_bytes("tx_bytes");
+    answer = then.tv_sec && ms < 5000 && rx >= rx_then && tx >= tx_then &&
+             rx - rx_then >= 64 * 1024 && rx - rx_then > 4 * (tx - tx_then);
+    then = now;
+    rx_then = rx;
+    tx_then = tx;
+    return answer;
+}
+
+static void *ba_thread(void *arg)
+{
+    (void)arg;
+    /* radiotap length into X, then only 802.11 action frames of the Block Ack category */
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 3),
+        BPF_STMT(BPF_ALU | BPF_LSH | BPF_K, 8),
+        BPF_STMT(BPF_MISC | BPF_TAX, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 2),
+        BPF_STMT(BPF_ALU | BPF_ADD | BPF_X, 0),
+        BPF_STMT(BPF_MISC | BPF_TAX, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xd0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_B | BPF_IND, 24),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 256),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog prog = { .len = sizeof(code) / sizeof(code[0]), .filter = code };
+    unsigned int requests = 0, responses = 0, failed = 0, delba = 0, reason = 0, held = 0;
+    int fd = real_socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);
+    struct sockaddr_ll sll = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL),
+                               .sll_ifindex = (int)real_index() };
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    /* protocol 0 until the filter is in place, so nothing unfiltered is queued */
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        real_bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+        logf_("rx ampdu: cannot listen (errno=%d)", errno);
+        goto done;
+    }
+    logf_("rx ampdu: on");
+    while (g_armed) {
+        unsigned char b[256];
+        struct sockaddr_ll from = { 0 };
+        socklen_t flen = sizeof(from);
+        ssize_t n = real_recvfrom(fd, b, sizeof(b), 0, (struct sockaddr *)&from, &flen);
+        if (n < 8 || from.sll_pkttype == PACKET_OUTGOING)
+            continue;
+        size_t rl = (size_t)(b[2] | b[3] << 8);
+        const unsigned char *m = b + rl;
+        if (rl < 8 || (size_t)n < rl + 30 || !g_fw_mac_set || memcmp(m + 4, g_fw_mac, 6) != 0)
+            continue;
+        if (m[25] == 2) {                       /* DELBA: the peer ends the agreement */
+            delba++;
+            reason = m[28] | m[29] << 8;
+            continue;
+        }
+        if (m[25] > 1 || (size_t)n < rl + 33)   /* ADDBA request or response */
+            continue;
+        if (!receiving()) {
+            held++;
+            continue;
+        }
+        struct { uint32_t which; unsigned char peer[6], bssid[6], body[12]; } q = { m[25], { 0 },
+                                                                                  { 0 }, { 0 } };
+        memcpy(q.peer, m + 10, 6);
+        memcpy(q.bssid, m + 16, 6);
+        memcpy(q.body, m + 24, 9);
+        int ret = nex_ioctl(NEX_BA, &q, sizeof(q), true);
+        if (ret < 0)
+            failed++;
+        else if (m[25] == 0)
+            requests++;
+        else
+            responses++;
+        if (requests + responses + failed <= 6)
+            logf_("rx ampdu: gave action %u token %u to the firmware -> ret=%d", m[25], m[26], ret);
+    }
+    logf_("rx ampdu: requests=%u responses=%u failed=%u delba=%u last reason=%u not receiving=%u",
+          requests, responses, failed, delba, reason, held);
+done:
+    if (fd >= 0)
+        real_close(fd);
+    g_ba_running = false;
+    return NULL;
+}
+
+static void start_ba_responder(void)
+{
+    pthread_t t;
+    uint32_t st[4] = { 0 };
+    if (access(RX_BA_OFF, F_OK) == 0 || nex_ioctl(NEX_BA, st, sizeof(st), false) < 0 ||
+        st[0] != NEX_BA_MAGIC || atomic_exchange(&g_ba_running, true))
+        return;
+    if (pthread_create(&t, NULL, ba_thread, NULL) == 0)
+        pthread_detach(t);
+    else
+        g_ba_running = false;
 }
 
 ssize_t send(int fd, const void *buf, size_t len, int flags)

@@ -1,0 +1,118 @@
+diff --git a/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c b/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
+--- a/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
++++ b/patches/bcm4375b1/18_41_117_sta/nexmon/src/ioctl.c
+@@ -242,6 +242,75 @@
+     nex_link_events++;
+ }
+ 
++/* Block Ack with an AirDrop peer. Monitor mode drops received frames before the firmware's own
++ * A-MPDU code, so the host passes the peer's Block Ack action frames in (ioctl 0x631). The peer
++ * gets a station entry on the primary BSS, which is made usable only while monitor mode is on. */
++static unsigned char *nex_peer_cfg = 0;    /* BSS we changed, 0: nothing to undo */
++static void *nex_peer_scb = 0;
++static unsigned char nex_peer_ea[6], nex_cfg_save[13];
++static unsigned int nex_ba_count[3] = { 0 };   /* requests, responses, refused */
++
++static void
++nex_peer_down(struct wlc_info *wlc)
++{
++    unsigned char *c = nex_peer_cfg;
++
++    if (!c)
++        return;
++    if (nex_peer_scb)
++        ((void (*)(void *, void *, unsigned int)) 0x10c5f5)(wlc, nex_peer_scb, 0x13);
++    memcpy(c + 0x04, nex_cfg_save, 2);
++    c[0x10] = nex_cfg_save[2];
++    memcpy(c + 0x48, nex_cfg_save + 3, 4);
++    memcpy(c + 0x60, nex_cfg_save + 7, 6);
++    nex_peer_scb = 0;
++    nex_peer_cfg = 0;
++}
++
++static void *
++nex_peer_up(struct wlc_info *wlc, unsigned char *ea, unsigned char *bssid)
++{
++    static const unsigned char rates[] = { 0x08,0x00,0x00,0x00,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xfa,0xff,0xff,0xff,0xfa,0xff,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x30,0x22,0xff,0xff,0xff,0xff };
++    static const unsigned char caps[] = { 0x40,0x50,0x1d,0x40,0x83,0xf8,0x00,0x20,0x00,0xe0,0x80,0xf2 };
++    unsigned char *c, *scb;
++
++    if (nex_peer_scb) {
++        int i = 0;
++        while (i < 6 && nex_peer_ea[i] == ea[i])
++            i++;
++        if (i == 6)
++            return nex_peer_scb;
++    }
++    nex_peer_down(wlc);
++    c = ((unsigned char *(*)(void *, void *)) 0x1f3d89)(wlc, 0);
++    if (!c || *(void **) c != (void *) wlc)
++        return 0;
++    memcpy(nex_cfg_save, c + 0x04, 2);
++    nex_cfg_save[2] = c[0x10];
++    memcpy(nex_cfg_save + 3, c + 0x48, 4);
++    memcpy(nex_cfg_save + 7, c + 0x60, 6);
++    nex_peer_cfg = c;
++    c[0x04] = 1;            /* enabled */
++    c[0x05] = 1;            /* up */
++    c[0x10] = 0;            /* not infrastructure: peers are looked up by their address */
++    memset(c + 0x48, 0, 4); /* no encryption */
++    memcpy(c + 0x60, bssid, 6);
++    scb = ((unsigned char *(*)(void *, void *, void *)) 0x10cd05)(wlc, c, ea);
++    if (!scb) {
++        nex_peer_down(wlc);
++        return 0;
++    }
++    ((void (*)(void *, void *, unsigned int)) 0x10c829)(wlc, scb, 1);   /* authenticated */
++    ((void (*)(void *, void *, unsigned int)) 0x10c829)(wlc, scb, 2);   /* associated */
++    ((void (*)(void *, void *, unsigned int)) 0x10c829)(wlc, scb, 16);  /* authorized */
++    memcpy(scb + 0x34, (void *) rates, sizeof(rates));
++    memcpy(scb, (void *) caps, sizeof(caps));
++    ((void (*)(void *, void *)) 0x10d4b9)(wlc, scb);                    /* rate control */
++    memcpy(nex_peer_ea, ea, 6);
++    nex_peer_scb = scb;
++    return scb;
++}
++
+ int
+ wlc_ioctl_hook(struct wlc_info *wlc, int cmd, char *arg, int len, void *wlc_if)
+ {
+@@ -327,6 +396,29 @@
+             }
+             break;
+ 
++        case 0x631:   /* Block Ack: in u32 which (0 ADDBA request, 1 response), peer[6], bssid[6],
++                       * body[12] from the category byte. len 16: magic, requests, responses, refused */
++            if (len == 16) {
++                unsigned int r[4] = { 0x42415258, nex_ba_count[0], nex_ba_count[1], nex_ba_count[2] };
++                memcpy(arg, r, sizeof(r));
++                ret = IOCTL_SUCCESS;
++            } else if (len >= 28 && wlc->monitor && *(unsigned int *) arg <= 1 && !(arg[4] & 1)) {
++                unsigned int which = *(unsigned int *) arg;
++                void *mod = *(void **) ((char *) wlc + (which ? 0x78 : 0x7c));
++                void *scb = 0;
++
++                if (mod && *(void **) mod == (void *) wlc)
++                    scb = nex_peer_up(wlc, (unsigned char *) arg + 4, (unsigned char *) arg + 10);
++                if (scb) {
++                    ((void (*)(void *, void *, void *)) (which ? 0x1e2341 : 0x87249))(mod, scb, arg + 16);
++                    nex_ba_count[which]++;
++                    ret = IOCTL_SUCCESS;
++                } else {
++                    nex_ba_count[2]++;
++                }
++            }
++            break;
++
+         case 0x614:
+             if (len >= (int) sizeof(nex_dp_stat)) {
+                 memcpy(arg, nex_dp_stat, sizeof(nex_dp_stat));
+@@ -349,6 +441,8 @@
+             } else {
+                 wlc_for_chanspec->pub->tunables->copycount = 2;
+             }
++            if (*(uint32_t *) arg == 0)
++                nex_peer_down(wlc);
+             path_to_wl_set_monitor(wlc_for_chanspec, *(uint32_t *) arg);
+             if (*(uint32_t *) arg != 0)
+                 nex_link_event(wlc);

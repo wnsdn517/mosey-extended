@@ -22,6 +22,22 @@ $cc = Join-Path $Ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-
 & $cc -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -o "$stage\moseynex\libmoseynex.so" "$here\moseynex.c" -ldl
 if ($LASTEXITCODE) { throw 'shim build failed' }
 
+# 1b. location tag for received videos (bionic), and the Wi-Fi rejoin helper (dex, needs a JDK)
+& $cc -O2 -Wall -Wextra -o "$stage\tools\mp4loc" "$here\tools\mp4loc.c"
+if ($LASTEXITCODE) { throw 'mp4loc build failed' }
+& $cc -O2 -Wall -Wextra -o "$stage\tools\videoflag" "$here\tools\videoflag.c" -lz
+if ($LASTEXITCODE) { throw 'videoflag build failed' }
+$sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+$androidJar = "$sdk\platforms\android-36\android.jar"
+$classes = Join-Path $out 'rejoin-classes'
+Remove-Item -Recurse -Force $classes -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $classes | Out-Null
+& javac -encoding UTF-8 --release 11 -classpath $androidJar -d $classes "$here\tools\rejoin\Rejoin.java"
+if ($LASTEXITCODE) { throw 'javac failed' }
+& "$sdk\build-tools\37.0.0\d8.bat" --min-api 31 --lib $androidJar --output $classes "$classes\Rejoin.class"
+if ($LASTEXITCODE) { throw 'd8 failed' }
+Copy-Item "$classes\classes.dex" "$stage\moseynex\rejoin.dex"
+
 # 2. mosey_server: radio=1 + ARMv8.2 (retaa/ldapr) patches
 python -I "$here\patch_mosey_server.py" "$repo\system\vendor\bin\mosey_server" "$stage\system\vendor\bin\mosey_server"
 if ($LASTEXITCODE) { throw 'patch failed' }
@@ -58,7 +74,7 @@ if (-not (Test-Path $fw)) { throw "missing $fw (run nexmon\build_fw.sh in WSL)" 
 Copy-Item $fw "$stage\firmware\"
 Copy-Item "$here\tools\wlmon" "$stage\tools\"
 # 5. scripts (standalone; mosey_flag.sh writes phenotype flag 45704091)
-foreach ($f in 'module.prop', 'customize.sh', 'post-fs-data.sh', 'service.sh', 'mosey_flag.sh', 'monwatch.sh', 'status.sh', 'report.sh', 'action.sh', 'uninstall.sh') {
+foreach ($f in 'module.prop', 'customize.sh', 'post-fs-data.sh', 'service.sh', 'app_reload.sh', 'mosey_flag.sh', 'monwatch.sh', 'status.sh', 'report.sh', 'action.sh', 'uninstall.sh') {
     [IO.File]::WriteAllText("$stage\$f", ([IO.File]::ReadAllText("$here\module\$f") -replace "`r`n", "`n"))
 }
 # ksud's sepolicy parser rejects some comment text: ship the rules only

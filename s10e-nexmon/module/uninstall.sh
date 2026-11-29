@@ -24,6 +24,7 @@ if [ "$1" = db ]; then remove_flag "$SQ" "$MOSEY_DB"; exit; fi
 if [ "$1" != run ]; then
   # the module directory is deleted right after this script: keep copies
   mkdir -p $WORK && cp "$0" $WORK/uninstall.sh && cp "$SQ" $WORK/sqlite3 && chmod 755 $WORK/sqlite3
+  cp $MODDIR/tools/videoflag $WORK/videoflag && chmod 755 $WORK/videoflag
   nohup setsid sh $WORK/uninstall.sh run >/dev/null 2>&1 </dev/null &
   exit 0
 fi
@@ -44,6 +45,8 @@ if [ -f $DB ]; then
   rm -f $G/files/phenotype/shared/$PKG.pb      # rebuilt without the flag
   am force-stop com.google.android.gms
 fi
+pkill -f "videoflag -w" 2>/dev/null
+[ -x $WORK/videoflag ] && $WORK/videoflag -r >/dev/null 2>&1   # MoseyApp rewrites videos again
 cmd deviceidle whitelist -com.google.android.mosey >/dev/null 2>&1
 rm -f /data/local/tmp/phenotype-backup-*.db /data/local/tmp/mosey-s10e.log /data/local/tmp/mosey-s10e.log.prev
 rm -f /sdcard/Download/mosey-report.txt /sdcard/Download/mosey-report.tar.gz

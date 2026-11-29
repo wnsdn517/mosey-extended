@@ -22,11 +22,17 @@ STOCK_SHA=1676f46ce56b96f58dc70de08beaab4ab3362ee6dd751465a8d6a0023c3c54ad
 echo "$(date) post-fs-data" > $LOG
 
 # bootloop guard: counted here, cleared by service.sh after a completed boot. On the third start in
-# a row without one, the module disables itself and changes nothing.
+# a row without one, the module disables itself and changes nothing. $MODDIR/no_bootloop_guard turns
+# all boot protection off: this count, the watchdog below and giving up on hiding a ROM's app.
 STATE=/data/adb/mosey-extended
 mkdir -p $STATE
 n=$(tr -cd 0-9 2>/dev/null < $STATE/boot_count)
 n=$(( ${n:-0} + 1 ))
+if [ -f $MODDIR/no_bootloop_guard ]; then
+  echo "no_bootloop_guard set: boot protection is off" >> $LOG
+  rm -f $STATE/hide_try
+  n=0                              # nothing is carried over to when it is turned on again
+fi
 if [ $n -ge 3 ]; then
   touch $MODDIR/disable
   rm -f $STATE/boot_count
@@ -42,7 +48,7 @@ sync
 # boot watchdog: a system that crashes over and over during boot never restarts the kernel, so the
 # count above would not grow. If the boot is not complete after 10 minutes (a first boot after a ROM
 # update is slow), save a report, disable the module and reboot. $MODDIR/no_watchdog turns it off.
-if [ ! -f $MODDIR/no_watchdog ]; then
+if [ ! -f $MODDIR/no_watchdog ] && [ ! -f $MODDIR/no_bootloop_guard ]; then
   nohup sh -c '
     t=0
     while [ "$(getprop sys.boot_completed)" != 1 ]; do

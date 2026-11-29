@@ -7,3 +7,6 @@ META-INF/** text eol=lf
 
 # Denote all files that are truly binary and should not be modified.
 common/addon/**/tools/** binary
+
+# git apply in WSL needs the line endings the patches were made with
+*.patch text eol=lf

@@ -1,9 +1,9 @@
 #!/system/bin/sh
-# report.sh [reason]: collects diagnostics into one archive in Download: report.txt and the
-# phone's Wi-Fi firmware (needed to port to another model or firmware). Runs automatically when the
-# installer aborts or something fails, and from the module's Action button. The file stays on the
-# phone; nothing is sent anywhere. In report.txt MAC and local IP addresses, Wi-Fi names, device
-# names and mail addresses are masked, but check it before sharing.
+# report.sh [reason]: collects diagnostics into one archive in Download: report.txt, the module's
+# logs in full and the phone's Wi-Fi firmware (needed to port to another model or firmware). Runs
+# automatically when the installer aborts or something fails, and from the module's Action button. The
+# file stays on the phone; nothing is sent anywhere. In the text files MAC and IP addresses (local and
+# IPv6), Wi-Fi names, device names and mail addresses are masked, but check them before sharing.
 MODDIR=${0%/*}
 LOGDIR=/data/adb/mosey-extended
 OUT=${OUT:-/sdcard/Download/mosey-report.tar.gz}
@@ -18,6 +18,7 @@ mask() {
     -e 's/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/xx:xx:xx:xx:xx:xx/g' \
     -e 's/(^|[^0-9.])(192\.168|10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.[0-9]{1,3}\.[0-9]{1,3}/\1x.x.x.x/g' \
     -e 's/fe80::[0-9a-fA-F:]+/fe80::x/g' \
+    -e 's/(^|[^0-9a-fA-F:])[23][0-9a-fA-F]{3}:[0-9a-fA-F]{0,4}:[0-9a-fA-F:]*[0-9a-fA-F:]/\1x::x/g' \
     -e 's/(ssid|SSID)([=: ]+)"[^"]*"/\1\2"***"/g' \
     -e "s/(ssid|SSID)=('[^']*'|[^,\") ]+)/\1=***/g" \
     -e 's/([dD]eviceName)=[^,)]*/\1=***/g' \
@@ -93,6 +94,15 @@ flag_state() {
   [ -x $SQ ] || SQ=$INSTALLED/vendor/bin/sqlite3_mosey
   [ -x $SQ ] && $SQ -readonly -cmd ".timeout 5000" $G/databases/phenotype.db \
     "select 'override', config_package_id, account_id, value, type from flag_overrides where name='45704091';" 2>&1
+}
+
+# adds the module's logs in full (report.txt only has their ends), masked in the same way
+copy_logs() {
+  mkdir -p "$TMP/mosey-report/logs" || return
+  for f in $LOGDIR/*.log $LOGDIR/*.log.old /data/local/tmp/mosey-s10e.log /data/local/tmp/mosey-s10e.log.prev; do
+    [ -f "$f" ] || continue
+    mask < "$f" > "$TMP/mosey-report/logs/${f##*/}" && echo "included: logs/${f##*/}" || echo "copy failed: $f"
+  done
 }
 
 # adds the firmware images to the archive; this module's own patched image is left out
@@ -197,7 +207,7 @@ mkdir -p "${OUT%/*}" 2>/dev/null
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/mosey-report" || exit 1
 collect "$*" 2>&1 | mask > "$TMP/mosey-report/report.txt" 2>/dev/null || exit 1
-{ sec "files in this archive"; copy_fw; } >> "$TMP/mosey-report/report.txt" 2>&1
+{ sec "files in this archive"; copy_logs; copy_fw; } >> "$TMP/mosey-report/report.txt" 2>&1
 tar -czf "$OUT" -C "$TMP" mosey-report || exit 1
 chmod 0660 "$OUT" 2>/dev/null
 # make it show up in the Files app
